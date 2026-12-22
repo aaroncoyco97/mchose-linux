@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Mouse
+Name=MCHOSE Mouse
 Comment=Configure the MCHOSE mouse
 Exec=mchose-gui
-Icon=mchose
+Icon=input-mouse
 Terminal=false
 Categories=Settings;HardwareSettings;

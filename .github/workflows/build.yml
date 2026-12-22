@@ -1,0 +1,40 @@
+name: Build Arch Linux package
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed git rust qt6-base qt6-declarative systemd-libs libnotify
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build package and run Rust tests
+        run: |
+          useradd --create-home builder
+          mkdir -p target/package-build target/packages
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env \
+            BUILDDIR="$GITHUB_WORKSPACE/target/package-build" \
+            PKGDEST="$GITHUB_WORKSPACE/target/packages" \
+            makepkg --noconfirm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mchose-linux-arch-x86_64
+          path: target/packages/*.pkg.tar.zst
+          if-no-files-found: error

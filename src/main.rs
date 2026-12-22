@@ -22,6 +22,11 @@ mchose - configure MCHOSE mice on Linux
 
   mchose dpi <value>             set the active DPI stage
   mchose dpi <value> --stage N   set stage N (0-5)
+  mchose dpi <x> <y> --stage N   independent axes on supported mice
+  mchose stage-count <1-6>       set number of enabled stages
+  mchose button <0-5> <type> <value>  remap a button (decimal values)
+  mchose status-json             machine-readable device state
+  mchose monitor <pause|resume|status>  share access with M HUB
   mchose dpi --list a,b,c,d,e,f  set all six stages at once
   mchose stage <0-5>             switch the active stage
   mchose rate <hz>               125 500 1000 2000 4000 8000 (G3 family: 125 250 500 1000)
@@ -29,10 +34,11 @@ mchose - configure MCHOSE mice on Linux
   mchose sleep <minutes>         0 disables
   mchose profile <0-2>
 
-  mchose lod <mm>                lift-off distance, 1 or 2
+  mchose lod <mm>                lift-off distance, model dependent
   mchose motion-sync <on|off>
   mchose ripple <on|off>
   mchose angle-snap <on|off>
+  mchose performance-mode <performance|gaming|extreme>  L7 Ultra family
   mchose game-mode <1|2|3>
 
   mchose backup [file]           save the config block
@@ -47,14 +53,25 @@ mchose - configure MCHOSE mice on Linux
 
 Options: --device /dev/hidrawN   skip autodetection
 
-Lift-off is the one setting the mouse never reports back, so the last value
-written is kept in ~/.local/state/mchose/. Everything else is read from the
-mouse itself.
+On older L7 firmware, the last lift-off value is kept in ~/.local/state/mchose/.
+Newer models expose it in the configuration.
 ";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    if args.first().map(String::as_str) == Some("--serve") {
+        return match mchose::service::serve() { Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("{e}"); ExitCode::FAILURE } };
+    }
+    let direct = args.first().map(String::as_str) == Some("--direct");
+    if !direct {
+        match mchose::service::forward(&args) {
+            Ok(Some(result)) => { print!("{}", result.stdout); eprint!("{}", result.stderr); return ExitCode::from(result.code); },
+            Ok(None) => {},
+            Err(e) => { eprintln!("mchose: {e}"); return ExitCode::FAILURE; }
+        }
+    }
+    let _lock = match mchose::service::hid_lock() { Ok(lock) => lock, Err(e) => { eprintln!("mchose: {e}"); return ExitCode::FAILURE; } };
+    match run(if direct { &args[1..] } else { &args }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mchose: {e}");
@@ -90,6 +107,22 @@ fn run(args: &[String]) -> R {
         return Ok(());
     }
 
+    if command == "monitor" {
+        let action = args.get(1).map(String::as_str).unwrap_or("status");
+        println!("{}", mchose::service::monitor_command(action).map_err(io)?);
+        return Ok(());
+    }
+    if mchose::service::monitor_paused() {
+        if command == "status-json" {
+            println!("{}", mchose::service::paused_status());
+            return Ok(());
+        }
+        return Err("Monitoring paused for M HUB. Close the web driver and run mchose monitor resume.".into());
+    }
+    if command == "status-json" {
+        println!("{}", mchose::status::snapshot(explicit.as_deref()));
+        return Ok(());
+    }
     let mouse = open_device(explicit.as_deref())?;
     match mouse.family {
         Family::G3 => return run_g3(&mouse, command, &args, raw_flag, stage_opt, list_opt),
@@ -97,66 +130,94 @@ fn run(args: &[String]) -> R {
         Family::L7 => {}
     }
     let dev = &mouse.dev;
+    let identity = proto::identity(dev).map_err(io)?;
+    let model = proto::model(identity.pid);
 
     match command {
         "info" => info(dev),
-        "show" => show(dev, raw_flag),
+        "show" => show(dev, raw_flag, model, identity.connect_mode == 0),
         "dpi" => {
             if let Some(list) = list_opt {
-                dpi_list(dev, &list)
+                dpi_list(dev, &list, model)
             } else {
                 let value: u16 = num(args.get(1), "dpi <value>")?;
                 let stage = match stage_opt {
                     Some(s) => Some(s.parse::<u8>().map_err(|_| "--stage takes 0-5")?),
                     None => None,
                 };
-                dpi(dev, value, stage)
+                dpi(dev, value, args.get(2).map(|v| v.parse::<u16>().map_err(|_| "invalid Y DPI")).transpose()?, stage, model, identity.connect_mode == 0)
             }
         }
-        "stage" => stage(dev, num(args.get(1), "stage <0-5>")?),
-        "rate" => rate(dev, num(args.get(1), "rate <hz>")?),
+        "stage" => stage(dev, num(args.get(1), "stage <0-5>")?, model),
+        "rate" => rate(dev, num(args.get(1), "rate <hz>")?, identity.connect_mode),
         "debounce" => debounce(dev, num(args.get(1), "debounce <ms>")?),
         "sleep" => sleep_minutes(dev, num(args.get(1), "sleep <minutes>")?),
         "profile" => {
             let p: u8 = num(args.get(1), "profile <0-2>")?;
+            if p > 2 { return Err("profile takes 0, 1 or 2".into()); }
+            backup_once(dev)?;
             proto::set_profile(dev, p).map_err(io)?;
+            proto::confirm_where(dev, "profile change", |config| config.profile() == p).map_err(io)?;
             println!("profile {p}");
             Ok(())
         }
         "lod" => {
-            let mm: u8 = num(args.get(1), "lod <mm>")?;
-            let index = match mm {
-                1 => 0,
-                2 => 1,
-                _ => return Err("lod takes 1 or 2 (mm)".into()),
-            };
-            flags(dev, |lod, _, _, _| *lod = index)?;
+            let mm = args.get(1).ok_or("lod <mm>")?;
+            let index = model.lod_index(mm).ok_or_else(|| format!("lod takes {}", model.lod.join(", ")))?;
+            flags(dev, model, |lod, _, _, _| *lod = index)?;
             println!("lift-off distance {mm} mm");
             Ok(())
         }
+        "stage-count" => {
+            let n: u8 = num(args.get(1), "stage-count <1-6>")?;
+            if !(1..=6).contains(&n) { return Err("stage count must be 1-6".into()); }
+            edit_dpi(dev, model, Config::read(dev).map_err(io)?, |c| { c.set_enabled_stages(n); if c.wireless_dpi_stage() >= n || c.wired_dpi_stage() >= n { c.set_dpi_stage(n - 1); } })?;
+            Ok(())
+        }
+        "button" => {
+            let index: usize = num(args.get(1), "button <index> <type> <value>")?;
+            let kind: u8 = num(args.get(2), "button <index> <type> <value>")?;
+            let value: u32 = num(args.get(3), "button <index> <type> <value>")?;
+            backup_once(dev)?;
+            proto::set_button(dev, index, kind, value).map_err(io)
+        }
         "motion-sync" => {
             let on = onoff(args.get(1))? == 1;
-            flags(dev, |_, _, _, sync| *sync = on)?;
+            flags(dev, model, |_, _, _, sync| *sync = on)?;
             println!("motion sync {}", onoff_str(on));
             Ok(())
         }
         "ripple" => {
             let on = onoff(args.get(1))? == 1;
-            flags(dev, |_, r, _, _| *r = on)?;
+            flags(dev, model, |_, r, _, _| *r = on)?;
             println!("ripple control {}", onoff_str(on));
             Ok(())
         }
         "angle-snap" => {
             let on = onoff(args.get(1))? == 1;
-            flags(dev, |_, _, a, _| *a = on)?;
+            flags(dev, model, |_, _, a, _| *a = on)?;
             println!("angle snapping {}", onoff_str(on));
             Ok(())
+        }
+        "performance-mode" => {
+            let input = args.get(1).ok_or("performance-mode <performance|gaming|extreme>")?;
+            let mode = match input.to_ascii_lowercase().as_str() {
+                "1" | "performance" => 1,
+                "2" | "gaming" => 2,
+                "3" | "extreme" => 3,
+                _ => return Err("performance-mode takes performance, gaming or extreme".into()),
+            };
+            performance_mode(dev, model, mode)
         }
         "game-mode" => {
             let mode: u8 = num(args.get(1), "game-mode <1|2|3>")?;
             if !(1..=3).contains(&mode) {
                 return Err("game-mode takes 1, 2 or 3".into());
             }
+            if model.axes {
+                return performance_mode(dev, model, mode);
+            }
+            backup_once(dev)?;
             proto::set_game_mode(dev, mode).map_err(io)?;
             std::thread::sleep(std::time::Duration::from_millis(60));
             let (_, _, _, got) = proto::basics(dev).map_err(io)?;
@@ -167,7 +228,7 @@ fn run(args: &[String]) -> R {
             Ok(())
         }
         "backup" => backup(dev, args.get(1).map(PathBuf::from)),
-        "restore" => restore(dev, args.get(1).ok_or("usage: mchose restore <file>")?),
+        "restore" => restore(dev, args.get(1).ok_or("usage: mchose restore <file>")?, model),
         "preset" => match args.get(1).map(String::as_str) {
             None => list_presets(dev),
             Some("save") => {
@@ -180,6 +241,7 @@ fn run(args: &[String]) -> R {
             Some(name) => {
                 let p = preset::get(name)
                     .ok_or_else(|| format!("no preset {name:?}. Try: mchose preset"))?;
+                backup_once(dev)?;
                 preset::apply(dev, &p).map_err(io)?;
                 println!("{name}");
                 describe(&p, "  ");
@@ -236,7 +298,7 @@ fn open_hint(path: &str, e: std::io::Error) -> String {
 fn info(dev: &HidRaw) -> R {
     let id = proto::identity(dev).map_err(io)?;
     let version = proto::version_string(dev).unwrap_or_default();
-    println!("device      {:04x}:{:04x}", id.vid, id.pid);
+    println!("device      {:04x}:{:04x}  {}", id.vid, id.pid, proto::model(id.pid).name);
     if version.is_empty() {
         println!("firmware    {:#010x}", id.firmware);
     } else {
@@ -264,10 +326,15 @@ fn link_name(mode: u8) -> &'static str {
     }
 }
 
-fn show(dev: &HidRaw, raw_flag: bool) -> R {
+fn show(dev: &HidRaw, raw_flag: bool, model: proto::Model, wired: bool) -> R {
     let c = Config::read(dev).map_err(io)?;
-    let active = c.wireless_dpi_stage() as usize;
-    println!("profile     {}", c.profile());
+    let active = if wired { c.wired_dpi_stage() } else { c.wireless_dpi_stage() } as usize;
+    if model.axes {
+        let profile_name = proto::profile_name(dev, c.profile()).ok();
+        println!("profile     {}{}", c.profile(), profile_name.map(|name| format!(" ({name})")).unwrap_or_default());
+    } else {
+        println!("profile     {}", c.profile());
+    }
     println!("stages      {} enabled", c.enabled_stages());
     for s in 0..DPI_STAGES {
         let mark = if s == active { "*" } else { " " };
@@ -286,13 +353,15 @@ fn show(dev: &HidRaw, raw_flag: bool) -> R {
     println!("angle snap  {}", onoff_str(angle_snap));
     println!("motion sync {}", onoff_str(motion_sync));
     println!("sensor      {:#04x}", c.sensor());
-    if let Ok((_, _, _, game)) = proto::basics(dev) {
+    if model.axes {
+        println!("performance mode {}", proto::PERFORMANCE_MODES[c.performance_mode() as usize - 1]);
+    } else if let Ok((_, _, _, game)) = proto::basics(dev) {
         println!("game mode   {game}");
     }
     println!("rotate      {}", c.rotate());
     println!(
-        "lod         {} mm (write-only, from this tool's state)",
-        if proto::stored_lod() == 0 { 1 } else { 2 }
+        "lod         {} mm",
+        model.lod_label(model.current_lod(&c)).unwrap_or("unknown")
     );
     if raw_flag {
         println!("\nraw config  {}", proto::hex(&c.body));
@@ -311,26 +380,41 @@ fn rate_name(index: u8) -> String {
 
 /// Read, change, write back, then read again and confirm it landed.
 fn edit<F: Fn(&mut Config)>(dev: &HidRaw, change: F) -> Result<Config, String> {
-    backup_once(dev)?;
     let mut c = Config::read(dev).map_err(io)?;
+    save_original(&c)?;
+    let before = c.body;
     change(&mut c);
+    if before == c.body {
+        return Ok(c);
+    }
     c.write(dev).map_err(io)?;
     proto::confirm(dev, &c).map_err(io)
 }
 
-fn dpi(dev: &HidRaw, value: u16, stage: Option<u8>) -> R {
-    check_dpi(value)?;
+fn edit_dpi<F: Fn(&mut Config)>(dev: &HidRaw, model: proto::Model, mut c: Config, change: F) -> Result<Config, String> {
+    save_original(&c)?;
+    let before = c.body;
+    change(&mut c);
+    if before == c.body {
+        return Ok(c);
+    }
+    c.write_dpi(dev, model).map_err(io)
+}
+
+fn dpi(dev: &HidRaw, value: u16, y: Option<u16>, stage: Option<u8>, model: proto::Model, wired: bool) -> R {
+    check_dpi(value, model.dpi_max)?;
+    if let Some(y) = y { if !model.axes { return Err("independent axes are unsupported on this model".into()); } check_dpi(y, model.dpi_max)?; }
     let current = Config::read(dev).map_err(io)?;
-    let target = stage.unwrap_or(current.wireless_dpi_stage()) as usize;
+    let target = stage.unwrap_or(if wired { current.wired_dpi_stage() } else { current.wireless_dpi_stage() }) as usize;
     if target >= DPI_STAGES {
         return Err(format!("stage must be 0-{}", DPI_STAGES - 1));
     }
-    edit(dev, |c| c.set_dpi(target, value))?;
+    edit_dpi(dev, model, current, |c| { c.set_dpi(target, value); if let Some(y) = y { c.set_dpi_y(target, y); } })?;
     println!("stage {target} set to {value} dpi");
     Ok(())
 }
 
-fn dpi_list(dev: &HidRaw, list: &str) -> R {
+fn dpi_list(dev: &HidRaw, list: &str, model: proto::Model) -> R {
     let values: Vec<u16> = list
         .split(',')
         .map(|v| v.trim().parse::<u16>().map_err(|_| format!("{v:?} is not a DPI value")))
@@ -339,9 +423,9 @@ fn dpi_list(dev: &HidRaw, list: &str) -> R {
         return Err(format!("--list takes exactly {DPI_STAGES} comma-separated values"));
     }
     for v in &values {
-        check_dpi(*v)?;
+        check_dpi(*v, model.dpi_max)?;
     }
-    edit(dev, |c| {
+    edit_dpi(dev, model, Config::read(dev).map_err(io)?, |c| {
         for (s, v) in values.iter().enumerate() {
             c.set_dpi(s, *v);
         }
@@ -351,9 +435,9 @@ fn dpi_list(dev: &HidRaw, list: &str) -> R {
     Ok(())
 }
 
-fn check_dpi(value: u16) -> R {
-    if value < 50 || value > 26000 {
-        return Err(format!("{value} dpi is outside the sensor range (50 to 26000)"));
+fn check_dpi(value: u16, max: u16) -> R {
+    if value < 50 || value > max {
+        return Err(format!("{value} dpi is outside the sensor range (50 to {max})"));
     }
     if value % 50 != 0 {
         return Err(format!("{value} dpi is not a multiple of 50"));
@@ -361,34 +445,26 @@ fn check_dpi(value: u16) -> R {
     Ok(())
 }
 
-fn stage(dev: &HidRaw, n: u8) -> R {
+fn stage(dev: &HidRaw, n: u8, model: proto::Model) -> R {
     if n as usize >= DPI_STAGES {
         return Err(format!("stage must be 0-{}", DPI_STAGES - 1));
     }
-    let c = edit(dev, |c| c.set_dpi_stage(n))?;
+    let current = Config::read(dev).map_err(io)?;
+    if n >= current.enabled_stages() { return Err("DPI stage is disabled".into()); }
+    let c = edit_dpi(dev, model, current, |c| c.set_dpi_stage(n))?;
     println!("active stage {n} ({} dpi)", c.dpi(n as usize));
     Ok(())
 }
 
-fn rate(dev: &HidRaw, hz: u32) -> R {
+fn rate(dev: &HidRaw, hz: u32, link: u8) -> R {
+    if link == 2 && hz > 1000 { return Err("Bluetooth is limited to 1000 Hz".into()); }
     let index = RATES
         .iter()
         .position(|r| *r == hz)
         .ok_or_else(|| format!("rate must be one of {}", RATES.map(|r| r.to_string()).join(", ")))?
         as u8;
     backup_once(dev)?;
-    // `0x11 0x41` owns the rate; the config block only mirrors it, so read it
-    // back rather than writing both and letting them fight.
-    proto::set_report_rate(dev, index, index).map_err(io)?;
-    std::thread::sleep(std::time::Duration::from_millis(60));
-    let c = Config::read(dev).map_err(io)?;
-    if c.wired_rate_index() != index && c.wireless_rate_index() != index {
-        return Err(format!(
-            "the mouse did not take {hz} Hz (it still reports {} wired, {} wireless)",
-            rate_name(c.wired_rate_index()),
-            rate_name(c.wireless_rate_index())
-        ));
-    }
+    proto::write_rate(dev, index, link == 0).map_err(io)?;
     println!("report rate {hz} Hz");
     Ok(())
 }
@@ -440,7 +516,14 @@ fn backup_once(dev: &HidRaw) -> R {
     if path.exists() {
         return Ok(());
     }
-    let c = Config::read(dev).map_err(io)?;
+    save_original(&Config::read(dev).map_err(io)?)
+}
+
+fn save_original(c: &Config) -> R {
+    let path = state_dir().join("config.original.bin");
+    if path.exists() {
+        return Ok(());
+    }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(io)?;
     }
@@ -449,14 +532,18 @@ fn backup_once(dev: &HidRaw) -> R {
     Ok(())
 }
 
-fn restore(dev: &HidRaw, from: &str) -> R {
+fn restore(dev: &HidRaw, from: &str, model: proto::Model) -> R {
     let body = fs::read(from).map_err(io)?;
     if body.len() != 63 {
         return Err(format!("{from} is {} bytes, expected 63", body.len()));
     }
+    backup_once(dev)?;
     let mut c = Config::read(dev).map_err(io)?;
     c.body.copy_from_slice(&body);
     c.write(dev).map_err(io)?;
+    if model.axes {
+        c.write_dpi(dev, model).map_err(io)?;
+    }
     proto::confirm(dev, &c).map_err(io)?;
     println!("restored from {from}");
     Ok(())
@@ -466,12 +553,24 @@ fn restore(dev: &HidRaw, from: &str) -> R {
 
 /// The four sensor flags travel together in one command, so read the live set,
 /// change the one asked for, and send them all.
-fn flags<F: Fn(&mut u8, &mut bool, &mut bool, &mut bool)>(dev: &HidRaw, change: F) -> R {
+fn flags<F: Fn(&mut u8, &mut bool, &mut bool, &mut bool)>(dev: &HidRaw, model: proto::Model, change: F) -> R {
+    backup_once(dev)?;
     let c = Config::read(dev).map_err(io)?;
     let (mut ripple, mut angle_snap, mut motion_sync) = c.perf_flags();
-    let mut lod = proto::stored_lod();
+    let mut lod = model.current_lod(&c);
     change(&mut lod, &mut ripple, &mut angle_snap, &mut motion_sync);
-    proto::set_flags(dev, lod, ripple, angle_snap, motion_sync).map_err(io)
+    proto::set_model_performance(dev, model, &c, lod, (ripple, angle_snap, motion_sync), None).map_err(io)
+}
+
+fn performance_mode(dev: &HidRaw, model: proto::Model, mode: u8) -> R {
+    if !model.axes {
+        return Err("Performance mode selection is unavailable on this model".into());
+    }
+    let c = Config::read(dev).map_err(io)?;
+    save_original(&c)?;
+    proto::set_model_performance(dev, model, &c, model.current_lod(&c), c.perf_flags(), Some(mode)).map_err(io)?;
+    println!("performance mode {}", proto::PERFORMANCE_MODES[mode as usize - 1]);
+    Ok(())
 }
 
 // ----------------------------------------------------------------- presets
@@ -479,7 +578,7 @@ fn flags<F: Fn(&mut u8, &mut bool, &mut bool, &mut bool)>(dev: &HidRaw, change: 
 fn list_presets(dev: &HidRaw) -> R {
     let now = preset::current(dev).ok();
     for (name, p) in preset::all() {
-        let live = now.as_ref() == Some(&p);
+        let live = now.as_ref().is_some_and(|current| p.matches_l7(current));
         println!("{} {name}", if live { "*" } else { " " });
         describe(&p, "    ");
         println!();
@@ -487,17 +586,22 @@ fn list_presets(dev: &HidRaw) -> R {
     if now.is_none() {
         return Ok(());
     }
-    if !preset::all().values().any(|p| now.as_ref() == Some(p)) {
+    if !preset::all().values().any(|p| now.as_ref().is_some_and(|current| p.matches_l7(current))) {
         println!("  the mouse is on none of these. `mchose preset save <name>` keeps it.");
     }
     Ok(())
 }
 
 fn describe(p: &Preset, pad: &str) {
-    println!("{pad}{} dpi on stage {}, {} Hz", p.dpi, p.stage, p.rate_hz);
+    let dpi = if p.y_dpi() != p.dpi {
+        format!("{} X / {} Y", p.dpi, p.y_dpi())
+    } else {
+        p.dpi.to_string()
+    };
+    println!("{pad}{dpi} dpi on stage {}, {} Hz", p.stage, p.rate_hz);
     println!(
         "{pad}lift-off {} mm, motion sync {}, ripple {}, angle snap {}",
-        if p.lod == 0 { 1 } else { 2 },
+        match p.lod { 0 => "1", 2 => "0.7", _ => "2" },
         onoff_str(p.motion_sync),
         onoff_str(p.ripple),
         onoff_str(p.angle_snap)
@@ -506,7 +610,7 @@ fn describe(p: &Preset, pad: &str) {
         "{pad}debounce {} ms, sleep {}, game mode {}",
         p.debounce_ms,
         if p.sleep_min == 0 { "off".into() } else { format!("{} min", p.sleep_min) },
-        p.game_mode
+        if p.game_mode == 0 { "unavailable".into() } else { p.game_mode.to_string() }
     );
 }
 
@@ -561,9 +665,11 @@ fn run_g3(
                     Some(s) => Some(s.parse::<u8>().map_err(|_| "--stage takes 0-5")?),
                     None => None,
                 };
+                if args.get(2).is_some() { return Err("independent axes are unsupported on this model".into()); }
                 g3_dpi(m, value, stage)
             }
         }
+        "stage-count" => { let n: u8 = num(args.get(1), "stage-count <1-6>")?; if !(1..=6).contains(&n) { return Err("stage count must be 1-6".into()); } g3_edit(m, |d| { d.dpi_count = n; d.dpi_index = d.dpi_index.min(n-1); })?; Ok(()) },
         "stage" => g3_stage(m, num(args.get(1), "stage <0-5>")?),
         "rate" => g3_rate(m, num(args.get(1), "rate <hz>")?),
         "debounce" => g3_debounce(m, num(args.get(1), "debounce <ms>")?),
@@ -763,12 +869,8 @@ fn g3_restore(m: &Mouse, from: &str) -> R {
         return Err(format!("{from} is {} bytes, expected {}", raw.len(), g3::FRAME));
     }
     let c = g3::Config::parse(&raw).map_err(io)?;
-    c.write(&m.dev).map_err(io)?;
-    std::thread::sleep(std::time::Duration::from_millis(60));
-    let got = g3::Config::read(&m.dev).map_err(io)?;
-    if got != c {
-        return Err("the mouse did not take the restored config".into());
-    }
+    if c.stub { return Err("Backup contains no live configuration".into()); }
+    g3_edit(m, |config| *config = c.clone())?;
     println!("restored from {from}");
     Ok(())
 }
@@ -837,9 +939,10 @@ fn run_v3(
                     Some(s) => Some(s.parse::<u8>().map_err(|_| "--stage takes 0-5")?),
                     None => None,
                 };
-                v3_dpi(m, value, stage)
+                v3_dpi(m, value, args.get(2).map(|v| v.parse::<u16>().map_err(|_| "invalid Y DPI")).transpose()?, stage)
             }
         }
+        "stage-count" => { let n: u8 = num(args.get(1), "stage-count <1-6>")?; if !(1..=6).contains(&n) { return Err("stage count must be 1-6".into()); } v3_edit_dpi(m, |d| { d.dpi_count = n; d.dpi_index = d.dpi_index.min(n-1); })?; Ok(()) },
         "stage" => v3_stage(m, num(args.get(1), "stage <0-5>")?),
         "rate" => v3_rate(m, num(args.get(1), "rate <hz>")?),
         "debounce" => v3_debounce(m, num(args.get(1), "debounce <ms>")?),
@@ -849,7 +952,11 @@ fn run_v3(
             if p > 2 {
                 return Err("profile takes 0, 1 or 2".into());
             }
+            v3_backup_once(m)?;
+            v3::ensure_writable(m).map_err(io)?;
             v3::set_profile(&m.dev, p).map_err(io)?;
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if v3::CommonConfig::read(&m.dev).map_err(io)?.profile_index != p { return Err("profile change not confirmed".into()); }
             println!("profile {p}");
             Ok(())
         }
@@ -1029,7 +1136,8 @@ fn v3_check_dpi(m: &Mouse, value: u16) -> R {
     Ok(())
 }
 
-fn v3_dpi(m: &Mouse, value: u16, stage: Option<u8>) -> R {
+fn v3_dpi(m: &Mouse, value: u16, y: Option<u16>, stage: Option<u8>) -> R {
+    if let Some(y) = y { v3_check_dpi(m, y)?; }
     v3_check_dpi(m, value)?;
     let common = v3::CommonConfig::read(&m.dev).map_err(io)?;
     let current = v3::DpiConfig::read(&m.dev, common.profile_index).map_err(io)?;
@@ -1039,7 +1147,8 @@ fn v3_dpi(m: &Mouse, value: u16, stage: Option<u8>) -> R {
     }
     v3_edit_dpi(m, |d| {
         d.dpi[target] = value;
-        d.dpi_y[target] = value;
+        d.dpi_y[target] = y.unwrap_or(value);
+        if y.is_some() { d.has_y = true; }
     })?;
     println!("stage {target} set to {value} dpi");
     Ok(())
@@ -1072,7 +1181,7 @@ fn v3_stage(m: &Mouse, n: u8) -> R {
         return Err(format!("only stages 0-{} are enabled", current.dpi_count - 1));
     }
     let d = v3_edit_dpi(m, |d| d.dpi_index = n)?;
-    let _ = v3::edit_common(m, |c| c.dpi_index = n);
+    v3::edit_common(m, |c| c.dpi_index = n).map_err(io)?;
     println!("active stage {n} ({} dpi)", d.dpi[n as usize]);
     Ok(())
 }
@@ -1133,6 +1242,7 @@ fn v3_backup(m: &Mouse, to: Option<PathBuf>) -> R {
 
 fn v3_restore(m: &Mouse, from: &str) -> R {
     let raw = fs::read(from).map_err(io)?;
+    v3_backup_once(m)?;
     v3::restore(m, &raw).map_err(io)?;
     println!("restored from {from}");
     Ok(())
@@ -1142,11 +1252,14 @@ fn v3_current_preset(m: &Mouse) -> Result<Preset, String> {
     let spec = v3::model_spec(m.pid, &m.name);
     let full = v3::FullConfig::read(m).map_err(io)?;
     let stage = full.dpi.dpi_index.min(v3::DPI_STAGES as u8 - 1);
-    let lod = if full.lod_index <= spec.preset_lod_index(0) { 0 } else { 1 };
+    let lod = if full.lod_index == 0 && spec.lod != v3::LodKind::TwoStep { 2 }
+        else if full.lod_index <= spec.preset_lod_index(0) { 0 } else { 1 };
     Ok(Preset {
         stage,
         dpi: full.dpi.dpi[stage as usize],
-        rate_hz: spec.rates.get(full.common.wireless_rate as usize).copied().unwrap_or(0),
+        dpi_y: (full.dpi.has_y && full.dpi.dpi_y[stage as usize] != full.dpi.dpi[stage as usize])
+            .then_some(full.dpi.dpi_y[stage as usize]),
+        rate_hz: spec.rates.get(if v3::is_dongle(m.pid) { full.common.wireless_rate } else { full.common.usb_rate } as usize).copied().unwrap_or(0),
         lod,
         motion_sync: full.common.motion_sync(),
         ripple: full.common.ripple(),
@@ -1160,6 +1273,7 @@ fn v3_current_preset(m: &Mouse) -> Result<Preset, String> {
 fn v3_preset_apply(m: &Mouse, name: &str) -> R {
     let p = preset::get(name).ok_or_else(|| format!("no preset {name:?}. Try: mchose preset"))?;
     v3_check_dpi(m, p.dpi)?;
+    v3_check_dpi(m, p.y_dpi())?;
     v3_backup_once(m)?;
     v3::apply_preset(m, &p).map_err(io)?;
     println!("{name}");
@@ -1171,7 +1285,7 @@ fn v3_list_presets(m: &Mouse) -> R {
     let spec = v3::model_spec(m.pid, &m.name);
     let now = v3::FullConfig::read(m).map_err(io)?;
     for (name, p) in preset::all() {
-        let live = now.matches_preset(&p, spec);
+        let live = now.matches_preset(&p, spec, v3::is_dongle(m.pid));
         println!("{} {name}", if live { "*" } else { " " });
         describe(&p, "    ");
         println!();

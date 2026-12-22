@@ -152,9 +152,9 @@ impl ModelSpec {
     /// Map a preset's binary LOD (0 = low, 1 = high) onto this model's scale.
     pub fn preset_lod_index(&self, preset_lod: u8) -> u8 {
         match self.lod {
-            LodKind::TwoStep => if preset_lod == 0 { 0 } else { 1 },
-            LodKind::ThreeStep => if preset_lod == 0 { 1 } else { 2 },
-            LodKind::FiveStep => if preset_lod == 0 { 1 } else { 4 },
+            LodKind::TwoStep => if preset_lod == 1 { 1 } else { 0 },
+            LodKind::ThreeStep => match preset_lod { 0 => 1, 2 => 0, _ => 2 },
+            LodKind::FiveStep => match preset_lod { 0 => 1, 2 => 0, _ => 4 },
         }
     }
 }
@@ -647,10 +647,12 @@ impl FullConfig {
         })
     }
 
-    pub fn matches_preset(&self, p: &Preset, spec: ModelSpec) -> bool {
+    pub fn matches_preset(&self, p: &Preset, spec: ModelSpec, wireless: bool) -> bool {
         let i = self.dpi.dpi_index as usize;
-        let rate_hz = spec.rates.get(self.common.wireless_rate as usize).copied().unwrap_or(0);
+        let rate = if wireless { self.common.wireless_rate } else { self.common.usb_rate };
+        let rate_hz = spec.rates.get(rate as usize).copied().unwrap_or(0);
         self.dpi.dpi[i] == p.dpi
+            && (if self.dpi.has_y { self.dpi.dpi_y[i] } else { self.dpi.dpi[i] }) == p.y_dpi()
             && self.dpi.dpi_index == p.stage
             && rate_hz == p.rate_hz
             && self.lod_index == spec.preset_lod_index(p.lod)
@@ -658,8 +660,9 @@ impl FullConfig {
             && self.common.ripple() == p.ripple
             && self.common.angle_snap() == p.angle_snap
             && self.common.left_debounce_ms == p.debounce_ms
+            && self.common.right_debounce_ms == p.debounce_ms
             && self.common.effective_sleep_min() == p.sleep_min
-            && self.common.game_mode() == p.game_mode
+            && (p.game_mode == 0 || self.common.game_mode() == p.game_mode)
     }
 }
 
@@ -677,7 +680,7 @@ pub fn backup_once(m: &Mouse) -> io::Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn ensure_writable(m: &Mouse) -> io::Result<()> {
+pub fn ensure_writable(m: &Mouse) -> io::Result<()> {
     if is_dongle(m.pid) {
         if let Ok(nodes) = device::candidates() {
             if nodes.iter().any(|n| n.vid == 0x3837 && KNOWN_PIDS.contains(&n.pid) && !is_dongle(n.pid)) {
@@ -761,7 +764,7 @@ pub fn apply_preset(m: &Mouse, p: &Preset) -> io::Result<()> {
         c.left_debounce_ms = p.debounce_ms;
         c.right_debounce_ms = p.debounce_ms;
         c.set_perf_flags(p.ripple, p.angle_snap, p.motion_sync);
-        c.set_game_mode(p.game_mode);
+        if p.game_mode != 0 { c.set_game_mode(p.game_mode); }
         if spec.lod != LodKind::FiveStep {
             c.set_sensor_lod_index(spec.lod, lod_idx);
         }
@@ -769,7 +772,9 @@ pub fn apply_preset(m: &Mouse, p: &Preset) -> io::Result<()> {
     edit_dpi(m, |d| {
         let clamped = p.dpi.clamp(DPI_MIN, spec.dpi_max);
         d.dpi[stage] = clamped;
-        d.dpi_y[stage] = clamped;
+        d.dpi_y[stage] = p.y_dpi().clamp(DPI_MIN, spec.dpi_max);
+        if p.dpi_y.is_some() { d.has_y = true; }
+        d.dpi_count = d.dpi_count.max(stage as u8 + 1);
         d.dpi_index = stage as u8;
     })?;
     if spec.lod == LodKind::FiveStep {

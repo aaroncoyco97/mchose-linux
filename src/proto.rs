@@ -39,7 +39,9 @@ pub fn payload_len(report: u8) -> usize {
 /// The whole payload goes out inverted, padding included.
 pub fn send(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<()> {
     let len = payload_len(report);
-    assert!(body.len() <= len, "command body longer than the report");
+    if body.is_empty() || body.len() > len || !matches!(report, REPORT_SHORT | REPORT_LONG) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid feature report"));
+    }
     let mut buf = vec![0xFFu8; len + 1];
     buf[0] = report;
     for (i, b) in body.iter().enumerate() {
@@ -58,7 +60,7 @@ pub fn send(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<()> {
 /// byte does not match, the way the vendor driver does.
 pub fn request(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<Vec<u8>> {
     let len = payload_len(report);
-    let command = body[0];
+    let command = *body.first().ok_or(io::ErrorKind::InvalidInput)?;
     let mut last = Vec::new();
     for attempt in 0..6 {
         send(dev, report, body)?;
@@ -67,12 +69,12 @@ pub fn request(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<Vec<u8>> {
         buf[0] = report;
         pace();
         let n = dev.get_feature(&mut buf)?;
-        buf.truncate(n.max(2));
+        buf.truncate(n);
         // An all-zero reply passes no useful field but can still carry a
         // correct echo: the mouse does that when its report channel has gone
         // quiet. No real reply in this protocol is entirely zero, so treat it
         // as a miss and ask again.
-        if buf.len() >= 2 && (buf[1] ^ 0xFF) == command && buf[2..].iter().any(|b| *b != 0) {
+        if buf.len() == len + 1 && buf[0] == report && (buf[1] ^ 0xFF) == command && buf[2..].iter().any(|b| *b != 0) {
             let payload: Vec<u8> = buf[2..].iter().map(|b| b ^ 0xFF).collect();
             logln!("<- {report:02x} {command:02x} {}", hex(&payload));
             return Ok(payload);
@@ -124,7 +126,7 @@ pub struct Identity {
 /// zeroed even though the frame is otherwise well formed. A zero vendor ID is
 /// the tell, so ask again rather than report a mouse that is nowhere.
 pub fn identity(dev: &HidRaw) -> io::Result<Identity> {
-    for _ in 0..4 {
+    for _ in 0..8 {
         let d = request(dev, REPORT_SHORT, &[0x06])?;
         if d.len() < 11 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short identity reply"));
@@ -134,12 +136,17 @@ pub fn identity(dev: &HidRaw) -> io::Result<Identity> {
             continue;
         }
         let flags = d[8];
+        if d[9] > 100 || !crate::device::VENDORS.contains(&u16le(&d, 0)) {
+            sleep(Duration::from_millis(120));
+            continue;
+        }
+        let (connect_mode, connected) = decode_link(u16le(&d, 2), flags);
         return Ok(Identity {
             vid: u16le(&d, 0),
             pid: u16le(&d, 2),
             firmware: u32::from_le_bytes([d[4], d[5], d[6], d[7]]),
-            connect_mode: flags & 0b0000_0111,
-            connected: flags & 0b0000_1000 != 0,
+            connect_mode,
+            connected,
             battery: d[9],
             charging: d[10],
         });
@@ -182,30 +189,27 @@ const SENSOR_OWNED_BITS: u8 = 0x01;
 impl Config {
     /// Read the live config with `0x12 0x67`.
     ///
-    /// The long-report channel can wedge and answer all zeros while the short
-    /// reports keep working. Re-selecting the profile with `0x11 0x58` wakes
-    /// it up, so do that rather than hand back a block of zeros that would
-    /// look like a wiped mouse.
+    /// A sleeping mouse can return empty config frames while the receiver
+    /// still answers short reports. Retry before treating it as unavailable.
     pub fn read(dev: &HidRaw) -> io::Result<Self> {
-        for attempt in 0..6 {
+        for attempt in 0..8 {
             let d = request(dev, REPORT_LONG, &[0x67])?;
             if d.len() < 63 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short config reply"));
             }
-            if d[..63].iter().any(|b| *b != 0) {
+            if (50..=42000).contains(&u16le(&d, 4)) {
                 let mut body = [0u8; 63];
                 body.copy_from_slice(&d[..63]);
                 return Ok(Self { body });
             }
-            if attempt > 0 {
-                logln!("config channel answered zeroes, re-selecting the profile");
-                set_profile(dev, 0)?;
+
+            if attempt < 7 {
+                sleep(Duration::from_millis((150 * (attempt + 1) as u64).min(600)));
             }
-            sleep(Duration::from_millis(150 * (attempt + 1) as u64));
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "the mouse keeps answering an empty config block. Unplug the dongle and plug it back in.",
+            "The mouse has not returned a live configuration. Move the mouse to wake it and retry.",
         ))
     }
 
@@ -294,11 +298,49 @@ impl Config {
     }
     pub fn set_dpi(&mut self, stage: usize, value: u16) {
         put_u16le(&mut self.body, 4 + stage * 2, value);
-        // keep the Y axis square unless the caller asked otherwise
+        self.set_dpi_y(stage, value);
+    }
+    pub fn set_dpi_y(&mut self, stage: usize, value: u16) {
         put_u16le(&mut self.body, 51 + stage * 2, value);
     }
     pub fn dpi_y(&self, stage: usize) -> u16 {
         u16le(&self.body, 51 + stage * 2)
+    }
+
+    /// Extended L7 Ultra DPI write (0x40), with independent stage indices
+    /// and X/Y arrays. The ordinary 0x57 config write cannot set both axes.
+    pub fn write_dpi(&self, dev: &HidRaw, model: Model) -> io::Result<Config> {
+        if !model.axes {
+            self.write(dev)?;
+            return confirm(dev, self);
+        }
+        let count = self.enabled_stages();
+        let payload = self.dpi_payload()?;
+        send(dev, REPORT_LONG, &payload)?;
+        confirm_where(dev, "DPI settings", |got| {
+            got.wired_dpi_stage() == self.wired_dpi_stage()
+                && got.wireless_dpi_stage() == self.wireless_dpi_stage()
+                && got.enabled_stages() == count
+                && got.body[4..16] == self.body[4..16]
+                && got.body[51..63] == self.body[51..63]
+        })
+    }
+
+    fn dpi_payload(&self) -> io::Result<[u8; 30]> {
+        let count = self.enabled_stages();
+        if !(1..=DPI_STAGES as u8).contains(&count)
+            || self.wired_dpi_stage() >= count || self.wireless_dpi_stage() >= count {
+            return Err(io::Error::other("Active DPI stage must be enabled"));
+        }
+        let mut payload = [0xff; 30];
+        payload[0] = 0x40;
+        payload[1] = self.wired_dpi_stage();
+        payload[2] = self.wireless_dpi_stage();
+        payload[3] = self.body[3];
+        payload[4..16].copy_from_slice(&self.body[4..16]);
+        payload[16] = count;
+        payload[18..30].copy_from_slice(&self.body[51..63]);
+        Ok(payload)
     }
 
     pub fn enabled_stages(&self) -> u8 {
@@ -326,6 +368,12 @@ impl Config {
     pub fn set_sleep_minutes(&mut self, m: u8) {
         self.body[19] = m;
     }
+    /// On Ultra-family firmware, the top two sensor bits encode the
+    /// three responsiveness modes. Zero is the factory Performance mode.
+    pub fn performance_mode(&self) -> u8 {
+        (self.sensor() >> 6).max(1)
+    }
+
     pub fn rotate(&self) -> u8 {
         self.body[49]
     }
@@ -379,6 +427,47 @@ pub fn basics(dev: &HidRaw) -> io::Result<(u16, u16, u8, u8)> {
     Ok((u16le(&d, 1), u16le(&d, 3), d[5], d[6]))
 }
 
+/// Read the name of an onboard profile without switching to it.
+pub fn profile_name(dev: &HidRaw, index: u8) -> io::Result<String> {
+    if index > 2 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let reply = request(dev, REPORT_LONG, &[0x68, index])?;
+    decode_profile_name(&reply, index)
+}
+
+fn decode_profile_name(reply: &[u8], index: u8) -> io::Result<String> {
+    if reply.first() != Some(&index) || reply.len() < 2 {
+        return Err(io::Error::other("Profile name reply did not match the requested slot"));
+    }
+    let name = reply[1..].split(|byte| *byte == 0).next().unwrap_or_default();
+    let name = std::str::from_utf8(name)
+        .map_err(|_| io::Error::other("Invalid UTF-8 profile name"))?
+        .trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(io::Error::other("Profile name unavailable"));
+    }
+    // M HUB appends numeric cloud metadata to downloaded profile names.
+    // Strip the two numeric suffixes while preserving dollars in the name.
+    let mut fields = name.rsplitn(3, '$');
+    let numeric = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+    let name = match (fields.next(), fields.next(), fields.next()) {
+        (Some(id), Some(source), Some(label))
+            if numeric(id) && numeric(source) && !label.trim().is_empty() => label.trim(),
+        _ => name,
+    };
+    // Factory names can include the original Chinese label.
+    if let Some(suffix) = name.strip_prefix("默认板载") {
+        if suffix.is_empty() {
+            return Ok(format!("Default onboard {}", index + 1));
+        }
+        if suffix.chars().all(|ch| ch.is_ascii_digit()) {
+            return Ok(format!("Default onboard {suffix}"));
+        }
+    }
+    Ok(name.to_owned())
+}
+
 /// `0x11 0x58`.
 pub fn set_profile(dev: &HidRaw, profile: u8) -> io::Result<()> {
     send(dev, REPORT_SHORT, &[0x58, profile])
@@ -409,7 +498,6 @@ pub fn set_flags_from(
     angle_snap: bool,
     motion_sync: bool,
 ) -> io::Result<()> {
-    store_lod(lod);
     send(
         dev,
         REPORT_SHORT,
@@ -423,6 +511,7 @@ pub fn set_flags_from(
         | (motion_sync as u8) << 4;
     let mut after = Config::read(dev)?;
     if after.sensor() == wanted {
+        store_lod(lod);
         return Ok(());
     }
     after.set_sensor(wanted);
@@ -430,6 +519,7 @@ pub fn set_flags_from(
     for _ in 0..5 {
         sleep(Duration::from_millis(120));
         if Config::read(dev)?.sensor() == wanted {
+            store_lod(lod);
             return Ok(());
         }
     }
@@ -476,22 +566,275 @@ pub fn store_lod(v: u8) {
     let _ = std::fs::write(path, v.to_string());
 }
 
+/// Read back a setting after a write. An empty or delayed response is
+/// retried without resending the write, which may already have succeeded.
+pub fn confirm_where(
+    dev: &HidRaw,
+    setting: &str,
+    matches: impl Fn(&Config) -> bool,
+) -> io::Result<Config> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut detail = String::from("read-back differs");
+    for attempt in 0..5 {
+        sleep(Duration::from_millis(120 * (attempt + 1)));
+        match Config::read(dev) {
+            Ok(after) if matches(&after) => return Ok(after),
+            Ok(_) => detail = "read-back differs".into(),
+            Err(error) => {
+                detail = error.to_string();
+                if !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                    break;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err(io::Error::other(format!(
+        "Write sent, but {setting} could not be confirmed ({detail}). Read the current settings before retrying."
+    )))
+}
+
 /// Read the config block back until it matches what was written, allowing for
 /// the bytes the mouse keeps for itself.
 pub fn confirm(dev: &HidRaw, wrote: &Config) -> io::Result<Config> {
-    let mut last = None;
-    for attempt in 0..5 {
-        sleep(Duration::from_millis(80 * (attempt + 1)));
-        let after = Config::read(dev)?;
-        if after.matches(wrote) {
-            return Ok(after);
+    confirm_where(dev, "configuration", |after| {
+        if !after.matches(wrote) {
+            logln!("write not confirmed, diff {}", wrote.diff(after));
+            return false;
         }
-        last = Some(after);
+        true
+    })
+}
+
+/// Change the polling rate and verify the active link's reported value.
+pub fn write_rate(dev: &HidRaw, index: u8, wired: bool) -> io::Result<Config> {
+    set_report_rate(dev, index, index)?;
+    confirm_where(dev, "polling rate", |config| {
+        (if wired { config.wired_rate_index() } else { config.wireless_rate_index() }) == index
+    })
+}
+
+/// Both connection bit layouts occur in feature-report firmware.
+fn decode_link(pid: u16, flags: u8) -> (u8, bool) {
+    if !model(pid).axes && flags & 0xf0 != 0 {
+        ((flags >> 5) & 7, flags & 0x10 != 0)
+    } else {
+        (flags & 7, flags & 8 != 0)
     }
-    let diff = last.as_ref().map(|c| wrote.diff(c)).unwrap_or_default();
-    logln!("write not confirmed, diff {diff}");
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("the mouse did not take the change ({diff})"),
-    ))
+}
+
+#[derive(Clone, Copy)]
+pub struct Model {
+    pub name: &'static str,
+    pub dpi_max: u16,
+    pub lod: &'static [&'static str],
+    pub lod_base: u8,
+    pub axes: bool,
+    pub readable_lod: bool,
+}
+
+pub fn model(pid: u16) -> Model {
+    let (name, dpi_max, lod_base, axes, readable_lod) = match pid {
+        0x4016 => ("MCHOSE L7 Ultra+", 42000, 0, true, true),
+        0x00b1 => ("MCHOSE L7 Ultra", 42000, 0, true, true),
+        0x4015 => ("MCHOSE L7 Pro+", 26000, 1, false, true),
+        0x00b0 => ("MCHOSE L7 Pro", 26000, 0, false, false),
+        0x0011 | 0x1011 => ("MCHOSE A7 Ultra", 42000, 0, false, true),
+        0x4019 => ("MCHOSE A7 V2 Ultra", 42000, 0, false, true),
+        0x4021 => ("MCHOSE A7 V2 Ultra+", 42000, 0, false, true),
+        0x4018 => ("MCHOSE A7 V2 Pro", 26000, 1, false, true),
+        0x4023 => ("MCHOSE A7 V2 Pro+", 26000, 0, false, true),
+        _ => ("MCHOSE mouse", 26000, 0, false, false),
+    };
+    Model { name, dpi_max, lod: if dpi_max == 42000 { &["0.7", "1", "2"] } else { &["1", "2"] }, lod_base, axes, readable_lod }
+}
+
+impl Model {
+    pub fn lod_index(self, mm: &str) -> Option<u8> {
+        let mm = mm.trim_end_matches(".0");
+        self.lod.iter().position(|v| *v == mm).map(|i| i as u8 + self.lod_base)
+    }
+    pub fn current_lod(self, config: &Config) -> u8 {
+        if self.readable_lod { config.sensor() & 3 } else { stored_lod() }
+    }
+    pub fn lod_label(self, index: u8) -> Option<&'static str> {
+        self.lod.get(index.checked_sub(self.lod_base)? as usize).copied()
+    }
+}
+
+pub const PERFORMANCE_MODES: [&str; 3] = ["Performance", "Gaming", "Extreme"];
+
+/// The Ultra family stores performance mode in the config rather than the
+/// receiver identity. Older models retain the separate game-mode command.
+pub fn current_mode(dev: &HidRaw, model: Model, config: &Config) -> Option<u8> {
+    if model.axes {
+        Some(config.performance_mode())
+    } else {
+        basics(dev).ok().map(|b| b.3).filter(|mode| (1..=3).contains(mode))
+    }
+}
+
+/// Build the performance report. For each toggle, zero preserves the existing
+/// setting, one turns it on and two turns it off. LOD is always explicit.
+fn performance_payload(
+    before: &Config,
+    lod: u8,
+    flags: (bool, bool, bool),
+    mode: Option<u8>,
+) -> [u8; 10] {
+    let previous = before.perf_flags();
+    let toggle = |old: bool, new: bool| {
+        if old == new { 0 } else if new { 1 } else { 2 }
+    };
+    [
+        0x42,
+        lod,
+        toggle(previous.0, flags.0),
+        toggle(previous.1, flags.1),
+        toggle(previous.2, flags.2),
+        0,
+        0,
+        mode.unwrap_or(0),
+        0,
+        0,
+    ]
+}
+
+/// Update LOD, processing toggles and (on Ultra-family models) mode without
+/// disturbing sensor rotation or the other performance settings.
+pub fn set_model_performance(
+    dev: &HidRaw,
+    model: Model,
+    before: &Config,
+    lod: u8,
+    flags: (bool, bool, bool),
+    mode: Option<u8>,
+) -> io::Result<()> {
+    if model.lod_label(lod).is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid lift-off index"));
+    }
+    if mode.is_some_and(|mode| !model.axes || !(1..=3).contains(&mode)) {
+        return Err(io::Error::other("Invalid or unsupported performance mode"));
+    }
+    if !model.readable_lod {
+        return set_flags_from(dev, before, lod, flags.0, flags.1, flags.2);
+    }
+
+    let wanted_mode = model.axes.then(|| mode.unwrap_or(before.performance_mode()));
+    if model.current_lod(before) == lod && before.perf_flags() == flags
+        && wanted_mode.is_none_or(|mode| mode == before.performance_mode()) {
+        return Ok(());
+    }
+    let payload = performance_payload(before, lod, flags, mode);
+    send(dev, REPORT_SHORT, &payload)?;
+    confirm_where(dev, "sensor performance settings", |got| {
+        model.current_lod(got) == lod
+            && got.perf_flags() == flags
+            && wanted_mode.is_none_or(|mode| got.performance_mode() == mode)
+            && got.rotate() == before.rotate()
+    })?;
+    Ok(())
+}
+
+pub fn button(config: &Config, index: usize) -> (u8, u32) {
+    let at = 20 + 4 * index;
+    let b = &config.body[at..at + 4];
+    (b[0] & 15, u32::from_be_bytes([0, b[1], b[2], b[3]]))
+}
+
+pub fn set_button(dev: &HidRaw, index: usize, kind: u8, value: u32) -> io::Result<()> {
+    if index >= 6 || !matches!(kind, 0 | 1 | 2 | 3 | 5 | 8 | 9 | 10) || value > 0xffffff {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = value.to_be_bytes();
+    send(dev, REPORT_LONG, &[0x52, index as u8, 0, kind, bytes[1], bytes[2], bytes[3]])?;
+    for _ in 0..5 {
+        sleep(Duration::from_millis(120));
+        if button(&Config::read(dev)?, index) == (kind, value) {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("mouse did not confirm the button assignment"))
+}
+
+#[cfg(test)]
+mod enhanced_tests {
+    use super::*;
+    #[test]
+    fn ultra_plus_capabilities() {
+        let m = model(0x4016);
+        assert_eq!(m.name, "MCHOSE L7 Ultra+");
+        assert_eq!(m.lod_index("0.7"), Some(0));
+        assert_eq!(m.lod_index("2"), Some(2));
+        assert_eq!(model(0x00b0).lod_index("2"), Some(1));
+        assert_eq!(model(0x4015).lod_index("1"), Some(1));
+        let mut c = Config { body: [0; 63] };
+        c.set_dpi(3, 1600);
+        c.set_dpi_y(3, 3200);
+        assert_eq!((c.dpi(3), c.dpi_y(3)), (1600, 3200));
+    }
+    #[test]
+    fn ultra_dpi_write_preserves_both_tables_and_link_stages() {
+        let mut config = Config { body: [0; 63] };
+        config.body[1] = 0x51;
+        config.body[2] = 0x42;
+        config.body[3] = 0x02;
+        config.set_enabled_stages(6);
+        for stage in 0..DPI_STAGES {
+            config.set_dpi(stage, 400 * (stage as u16 + 1));
+            config.set_dpi_y(stage, 800 * (stage as u16 + 1));
+        }
+        let payload = config.dpi_payload().unwrap();
+        assert_eq!(&payload[..4], &[0x40, 1, 2, 2]);
+        assert_eq!(&payload[4..16], &[0x90, 1, 0x20, 3, 0xb0, 4, 0x40, 6, 0xd0, 7, 0x60, 9]);
+        assert_eq!(&payload[16..18], &[6, 0xff]);
+        assert_eq!(&payload[18..30], &[0x20, 3, 0x40, 6, 0x60, 9, 0x80, 12, 0xa0, 15, 0xc0, 18]);
+        config.set_enabled_stages(2);
+        assert!(config.dpi_payload().is_err());
+    }
+
+    #[test]
+    fn profile_names_preserve_custom_names_and_validate_slot() {
+        let mut reply = vec![2];
+        reply.extend_from_slice(b"best settings\0");
+        assert_eq!(decode_profile_name(&reply, 2).unwrap(), "best settings");
+        let mut cloud = vec![2];
+        cloud.extend_from_slice(b"best settings$1$12345678\0");
+        assert_eq!(decode_profile_name(&cloud, 2).unwrap(), "best settings");
+        let mut dollars = vec![2];
+        dollars.extend_from_slice(b"custom$price$1$12345678\0");
+        assert_eq!(decode_profile_name(&dollars, 2).unwrap(), "custom$price");
+        assert!(decode_profile_name(&reply, 1).is_err());
+        assert!(decode_profile_name(&[0, 0], 0).is_err());
+        let mut factory = vec![1];
+        factory.extend_from_slice("默认板载2".as_bytes());
+        factory.push(0);
+        assert_eq!(decode_profile_name(&factory, 1).unwrap(), "Default onboard 2");
+    }
+
+    #[test]
+    fn ultra_performance_mode_and_toggle_encoding() {
+        let mut config = Config { body: [0; 63] };
+        for (raw, mode) in [(0x00, 1), (0x40, 1), (0x80, 2), (0xc0, 3)] {
+            config.body[17] = raw | 0x02;
+            assert_eq!(config.performance_mode(), mode);
+            assert_eq!(model(0x4016).current_lod(&config), 2);
+        }
+        config.body[17] = 0xd1; // Extreme, motion sync enabled, 1 mm LOD
+        config.body[49] = 0xf1; // Existing rotation must not be rewritten.
+        let mode_only = performance_payload(&config, 1, config.perf_flags(), Some(2));
+        assert_eq!(mode_only, [0x42, 1, 0, 0, 0, 0, 0, 2, 0, 0]);
+        let flags_only = performance_payload(&config, 1, (true, false, false), None);
+        assert_eq!(flags_only, [0x42, 1, 1, 0, 2, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn connection_layouts() {
+        assert_eq!(decode_link(0x4016, 0x39), (1, true));
+        assert_eq!(decode_link(0x4015, 0x31), (1, true));
+        assert_eq!(decode_link(0x00b0, 0x09), (1, true));
+        assert_eq!(decode_link(0x4016, 0x01), (1, false));
+    }
 }

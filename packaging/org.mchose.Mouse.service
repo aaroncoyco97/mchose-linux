@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.mchose.Mouse
+Exec=/usr/bin/mchose --serve
+SystemdService=mchose.service

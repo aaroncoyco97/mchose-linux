@@ -13,14 +13,17 @@ pub struct Preset {
     /// DPI button on the mouse keeps working and nothing else is lost.
     pub stage: u8,
     pub dpi: u16,
+    /// Independent Y sensitivity. Historical presets use the X value for both axes.
+    pub dpi_y: Option<u16>,
     pub rate_hz: u32,
-    /// 0 = 1 mm, 1 = 2 mm
+    /// 0 = 1 mm, 1 = 2 mm, 2 = 0.7 mm
     pub lod: u8,
     pub motion_sync: bool,
     pub ripple: bool,
     pub angle_snap: bool,
     pub debounce_ms: u8,
     pub sleep_min: u8,
+    /// Zero means the firmware does not expose a verifiable game mode.
     pub game_mode: u8,
 }
 
@@ -35,6 +38,7 @@ pub struct Preset {
 pub const CS: Preset = Preset {
     stage: 1,
     dpi: 800,
+    dpi_y: None,
     rate_hz: 1000,
     lod: 0,
     motion_sync: false,
@@ -54,6 +58,7 @@ pub const CS: Preset = Preset {
 pub const DESK: Preset = Preset {
     stage: 2,
     dpi: 1600,
+    dpi_y: None,
     rate_hz: 500,
     lod: 1,
     motion_sync: true,
@@ -63,6 +68,21 @@ pub const DESK: Preset = Preset {
     sleep_min: 5,
     game_mode: 1,
 };
+
+impl Preset {
+    pub fn y_dpi(&self) -> u16 {
+        self.dpi_y.unwrap_or(self.dpi)
+    }
+
+    /// Compare settings supported by the current L7-family device.
+    pub fn matches_l7(&self, current: &Self) -> bool {
+        let mut wanted = *self;
+        if wanted.game_mode == 0 || current.game_mode == 0 {
+            wanted.game_mode = current.game_mode;
+        }
+        wanted == *current
+    }
+}
 
 pub fn builtin() -> [(&'static str, Preset); 2] {
     [("cs", CS), ("desk", DESK)]
@@ -90,38 +110,98 @@ pub fn apply(dev: &HidRaw, p: &Preset) -> io::Result<()> {
     // three settings that have their own commands. One read, one block write,
     // one confirm: applying a preset used to take fifteen exchanges and choke
     // the mouse.
+    let id = proto::identity(dev)?;
+    let model = proto::model(id.pid);
+    let lod = model.lod_index(match p.lod { 0 => "1", 1 => "2", 2 => "0.7", _ => "" })
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let rate = proto::rate_index(p.rate_hz).ok_or(io::ErrorKind::InvalidInput)?;
+    let valid_dpi = |value: u16| (50..=model.dpi_max).contains(&value) && value % 50 == 0;
+    if !valid_dpi(p.dpi) || !valid_dpi(p.y_dpi()) || (!model.axes && p.y_dpi() != p.dpi)
+        || (id.connect_mode == 2 && p.rate_hz > 1000) || p.debounce_ms > 30 || p.game_mode > 3 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut c = Config::read(dev)?;
+    let game_mode = proto::current_mode(dev, model, &c);
+    let original = c.body;
+
+    if stage >= c.enabled_stages() as usize {
+        c.set_enabled_stages(stage as u8 + 1);
+    }
     c.set_dpi(stage, p.dpi);
+    if model.axes {
+        c.set_dpi_y(stage, p.y_dpi());
+    }
     c.set_dpi_stage(stage as u8);
+    if model.axes && c.body != original {
+        c = c.write_dpi(dev, model)?;
+    }
+
+    let before_block = if model.axes { c.body } else { original };
     c.set_debounce_ms(p.debounce_ms);
     c.set_sleep_minutes(p.sleep_min);
-    c.write(dev)?;
-    let after = proto::confirm(dev, &c)?;
-
-    if let Some(index) = proto::rate_index(p.rate_hz) {
-        proto::set_report_rate(dev, index, index)?;
+    if c.body != before_block {
+        c.write(dev)?;
+        c = proto::confirm(dev, &c)?;
     }
-    proto::set_flags_from(dev, &after, p.lod, p.ripple, p.angle_snap, p.motion_sync)?;
-    proto::set_game_mode(dev, p.game_mode)?;
+
+    if c.wired_rate_index() != rate || c.wireless_rate_index() != rate {
+        c = proto::write_rate(dev, rate, id.connect_mode == 0)?;
+    }
+    let flags = (p.ripple, p.angle_snap, p.motion_sync);
+    let wanted_mode = (p.game_mode != 0 && game_mode.is_some_and(|current| current != p.game_mode))
+        .then_some(p.game_mode);
+    if model.current_lod(&c) != lod || c.perf_flags() != flags || (model.axes && wanted_mode.is_some()) {
+        proto::set_model_performance(dev, model, &c, lod, flags, if model.axes { wanted_mode } else { None })?;
+    }
+    if !model.axes {
+        if let Some(mode) = wanted_mode {
+            proto::set_game_mode(dev, mode)?;
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if proto::basics(dev)?.3 != mode {
+                return Err(io::Error::other("Preset game mode was not confirmed"));
+            }
+        }
+    }
     Ok(())
 }
 
 /// How the mouse is set right now, so it can be saved or matched.
 pub fn current(dev: &HidRaw) -> io::Result<Preset> {
     let c = Config::read(dev)?;
+    let id = proto::identity(dev)?;
+    let model = proto::model(id.pid);
+    from_l7_config(&c, model, id.connect_mode == 0, proto::current_mode(dev, model, &c).unwrap_or(0))
+        .ok_or_else(|| io::Error::other("Incomplete mouse configuration"))
+}
+
+/// Build the current preset from a configuration already read by the service.
+pub fn from_l7_config(c: &Config, model: proto::Model, wired: bool, game_mode: u8) -> Option<Preset> {
+    let stage = if wired { c.wired_dpi_stage() } else { c.wireless_dpi_stage() };
+    if stage as usize >= DPI_STAGES {
+        return None;
+    }
+    let index = stage as usize;
+    let dpi = c.dpi(index);
+    let y = c.dpi_y(index);
+    let rate_index = if wired { c.wired_rate_index() } else { c.wireless_rate_index() };
     let (ripple, angle_snap, motion_sync) = c.perf_flags();
-    let stage = c.wireless_dpi_stage().min(DPI_STAGES as u8 - 1);
-    Ok(Preset {
+    Some(Preset {
         stage,
-        dpi: c.dpi(stage as usize),
-        rate_hz: proto::rate_hz(c.wireless_rate_index()).unwrap_or(0),
-        lod: crate::proto::stored_lod(),
+        dpi,
+        dpi_y: (model.axes && y != dpi).then_some(y),
+        rate_hz: proto::rate_hz(rate_index)?,
+        lod: match model.lod_label(model.current_lod(c))? {
+            "1" => 0,
+            "2" => 1,
+            "0.7" => 2,
+            _ => return None,
+        },
         motion_sync,
         ripple,
         angle_snap,
         debounce_ms: c.debounce_ms(),
         sleep_min: c.sleep_minutes(),
-        game_mode: proto::basics(dev).map(|b| b.3).unwrap_or(0),
+        game_mode: if (1..=3).contains(&game_mode) { game_mode } else { 0 },
     })
 }
 
@@ -151,6 +231,9 @@ fn load_saved() -> BTreeMap<String, Preset> {
                 Preset {
                     stage: get("stage", 0) as u8,
                     dpi: get("dpi", 800) as u16,
+                    dpi_y: fields.get("dpi_y")
+                        .and_then(|&value| u16::try_from(value).ok())
+                        .filter(|&value| value != get("dpi", 800) as u16),
                     rate_hz: get("rate", 1000) as u32,
                     lod: get("lod", 0) as u8,
                     motion_sync: get("motion_sync", 0) != 0,
@@ -183,6 +266,10 @@ fn load_saved() -> BTreeMap<String, Preset> {
 }
 
 pub fn save(name: &str, p: &Preset) -> io::Result<()> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['[', ']', '\n', '\r']) || name.eq_ignore_ascii_case("save") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid preset name"));
+    }
     let mut saved = load_saved();
     saved.insert(name.to_lowercase(), *p);
     let mut text = String::from("# mchose presets. Edit freely; a name here shadows a built-in.\n");
@@ -192,17 +279,53 @@ pub fn save(name: &str, p: &Preset) -> io::Result<()> {
             p.stage, p.dpi, p.rate_hz, p.lod, p.motion_sync as u8, p.ripple as u8,
             p.angle_snap as u8, p.debounce_ms, p.sleep_min, p.game_mode
         ));
+        if let Some(y) = p.dpi_y {
+            text.push_str(&format!("dpi_y={y}\n"));
+        }
     }
     let path = path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, text)
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(temporary, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_preset_uses_the_current_link_and_preserves_independent_axes() {
+        let mut config = Config { body: [0; 63] };
+        config.body[1] = 0x33; // 2000 Hz, stage 3 over USB
+        config.body[2] = 0x21; // 1000 Hz, stage 1 over wireless
+        config.set_enabled_stages(6);
+        config.set_dpi(1, 800);
+        config.set_dpi(3, 1600);
+        config.set_sensor(1); // 1 mm on Ultra+
+        config.set_debounce_ms(3);
+        config.set_sleep_minutes(5);
+        let model = proto::model(0x4016);
+
+        let wireless = from_l7_config(&config, model, false, 3).unwrap();
+        assert_eq!(wireless, CS);
+        let wired = from_l7_config(&config, model, true, 3).unwrap();
+        assert_eq!((wired.stage, wired.dpi, wired.rate_hz), (3, 1600, 2000));
+
+        config.set_dpi_y(1, 1000);
+        let asymmetric = from_l7_config(&config, model, false, 3).unwrap();
+        assert_eq!(asymmetric.y_dpi(), 1000);
+        assert_ne!(asymmetric, CS);
+        config.set_dpi_y(1, 800);
+        let without_game_mode = from_l7_config(&config, model, false, 0).unwrap();
+        assert!(CS.matches_l7(&without_game_mode));
+        assert_eq!(without_game_mode.game_mode, 0);
+        config.set_dpi_y(1, 1000);
+        let changed = from_l7_config(&config, model, false, 0).unwrap();
+        assert!(!CS.matches_l7(&changed));
+    }
+
     #[test]
     fn built_in_presets_never_disable_idle_sleep() {
         for (name, preset) in builtin() {

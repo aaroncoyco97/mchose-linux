@@ -8,3 +8,5 @@ pub mod log;
 pub mod preset;
 pub mod proto;
 pub mod v3;
+pub mod service;
+pub mod status;

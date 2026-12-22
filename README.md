@@ -1,18 +1,18 @@
 <div align="center">
 
-<img src="docs/icon.png" width="120" alt="mchose-linux icon: a gaming mouse with a violet light ring">
-
 # mchose-linux
 
 **Configure MCHOSE gaming mice on Linux.** DPI, polling rate, lift-off distance,
-debounce and sleep, from a CLI or a small window. No vendor driver, no browser.
+debounce, sleep, profiles and supported button assignments from a CLI or Qt 6
+window. A Plasma 6 widget shows battery and connection at a glance.
+
+This fork extends [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux)
+with the Qt configurator, session D-Bus service, Plasma widget, and additional
+L7 Ultra+ support.
 
 *Unofficial. Not made by, affiliated with, or endorsed by MCHOSE. This is an
 independent Linux port of settings the vendor only ships for Windows and a web
 page.*
-
-<img src="docs/window.png" width="360" alt="The mchose-linux window: preset row, six DPI stages, report rate, sensor settings, debounce and sleep">
-<img src="docs/cli.png" width="360" alt="mchose info, mchose show and mchose preset in a terminal, reporting a real MCHOSE L7 Pro">
 
 </div>
 
@@ -36,10 +36,19 @@ plus the collection rather than a hard-coded model list. That covers, at least:
 **M7** · **M7 Pro** · **M7 Ultra** · **A7** · **A7 Pro** · **A7 Ultra** ·
 **A7 V2** · **K7 Ultra** · **AX5** · **A5**
 
-Developed and verified on an **MCHOSE L7 Pro** (`5253:1020`, 8 kHz dongle,
-26000 DPI, firmware 5.12.2.1). Other models use the same frame and should work;
-if yours does not, open an issue with the output of `mchose devices` and
-`mchose log`.
+The original project was developed and verified on the **MCHOSE L7 Pro**
+(`5253:1020`, firmware 5.12.2.1).
+
+This fork has additionally been tested on a real **L7 Ultra+** (mouse firmware
+5.34.5.0, wired PID `3837:4016`, receiver `5253:1020`) on CachyOS with
+Plasma 6. The tests verified configuration reading, charging status, independent
+X/Y DPI and polling rate changes over USB and 2.4 GHz, onboard profile switching
+and profile names, local preset save/apply, the three performance modes, LOD
+changes, reconnection and persistence, alternating access with M HUB, and
+operation of the Plasma widget.
+
+Other L7 models use the same family protocol. Support depends on the model
+and firmware; the extended Ultra+ paths have been tested on that model.
 
 **The G3 family** (G3 V2 `3837:418c` / `3837:4245` dongle, G3 V2 Pro, G3 A,
 A7e) speaks a second protocol: 64-byte frames on the interrupt pipes instead
@@ -64,19 +73,64 @@ each node `[L7]`, `[G3]`, or `[V3]`, and both the CLI and GUI handle all three.
 
 ## Install
 
+### Arch Linux / CachyOS
+
+Clone the fork and build the Arch package:
+
 ```sh
-git clone https://github.com/alexfrih/mchose-linux.git
+git clone https://github.com/aaroncoyco97/mchose-linux.git
 cd mchose-linux
+mkdir -p target/package-build target/packages
+BUILDDIR="$PWD/target/package-build" PKGDEST="$PWD/target/packages" makepkg -si
+systemctl --user enable --now mchose.service
+```
+
+Keep the build directories under `target/` so makepkg's temporary source
+directory is separate from the Rust source tree. The package installs both
+binaries, the desktop launcher, udev rules, session D-Bus activation and the
+Plasma 6 widget. Reconnect the mouse or receiver after
+the first installation for the udev rule to take effect.
+
+### Build and install locally
+
+Install Rust, a C++ compiler, make, Qt 6 Base, Qt 6 Declarative, systemd
+development files and libnotify (for battery notifications). For Plasma,
+install Plasma 6 with its workspace D-Bus QML module.
+
+```sh
 ./install.sh
 ```
 
-Builds both binaries, symlinks them into `~/.local/bin`, adds the desktop entry
-and installs a udev rule (one `sudo`). The rule is what makes the mouse's hidraw
-node readable by your user. Without it nothing works, and the M HUB web page
-fails silently too, which is worth knowing on its own.
+The script builds the Rust CLI and Qt Quick application. It installs the user
+service and D-Bus activation under the current user's XDG directories, installs
+the widget, and uses sudo to install and reload the udev rule once. The service
+runs as the desktop user.
 
-Rust and `cargo` are the only build requirements. At runtime the CLI depends on
-`libc` and nothing else: no `hidapi`, no `libusb`, no daemon, no root.
+To build without installing:
+
+```sh
+cargo build --release --locked
+mkdir -p target/gui
+cd target/gui
+qmake6 ../../gui/mchose-gui.pro
+make
+```
+
+Run the unit tests with `cargo test --locked`. The GitHub Actions workflow also
+builds and tests the Arch package in a clean container and uploads the resulting
+package as a workflow artifact.
+
+### Plasma battery widget
+
+On the desktop or panel, enter edit mode, select Add Widgets and find **MCHOSE
+Mouse Battery**. The compact view shows the remaining charge and charging icon.
+Open it to view the connection, active DPI, polling rate and a shortcut to the
+configurator.
+
+The service updates every 60 seconds by default, detects device node changes and
+refreshes after resume. While the receiver remains attached and the mouse does
+not respond, the widget identifies the battery percentage as the last reading. It sends low-battery notifications at 20% and 10%. The
+monitoring interval and notifications are adjustable in the configurator.
 
 ## Use
 
@@ -84,10 +138,16 @@ Rust and `cargo` are the only build requirements. At runtime the CLI depends on
 mchose info                    # model, firmware, battery, link
 mchose show                    # DPI stages, report rate, debounce, sleep
 mchose dpi 1600                # set the active stage
+mchose dpi 1600 2400 --stage 2  # independent X and Y on supported models
 mchose dpi --list 400,800,1600,3200,6400,26000
+mchose stage-count 4           # number of enabled DPI stages
 mchose stage 2                 # switch the active stage
 mchose rate 8000               # 125 500 1000 2000 4000 8000
-mchose lod 1                   # lift-off distance in mm
+mchose lod 1                   # lift-off distance in mm (0.7 on supported models)
+mchose status-json             # machine-readable status
+mchose monitor pause           # release hardware access while using M HUB
+mchose monitor resume          # refresh settings after closing M HUB
+mchose performance-mode extreme  # Ultra family: performance, gaming, extreme
 mchose motion-sync on
 mchose debounce 3
 mchose sleep 0                 # 0 disables sleep
@@ -96,15 +156,15 @@ mchose restore <file>
 mchose log                     # every frame sent and received
 ```
 
-Every write is read back and compared, so a command that prints a result changed
-the mouse. A command that could not is an error, never a silent no-op. The first
-write of any kind saves the mouse's original configuration to
-`~/.local/state/mchose/config.original.bin`, once, so there is always a way back.
+Configuration writes are checked against read-back data where the protocol
+supports verification. Older L7 firmware does not expose a verified LOD value;
+that setting retains the historical local state file. The first configuration
+write saves an original config backup under `~/.local/state/mchose/`.
 
-`mchose-gui`, or **Mouse** in your application launcher, is the same thing in one
-window. Everything applies as you touch it and the mouse is read back
-afterwards, so what is on screen is what the mouse holds, never what was asked
-for.
+`mchose-gui`, or **MCHOSE Mouse** in your application launcher, is the same thing in one
+window. The application presents model-specific capabilities for DPI, polling, LOD,
+performance, button actions, presets, backups and diagnostics. Changes use the
+same commands as the CLI and refresh the displayed state after applying.
 
 ## Presets
 
@@ -130,6 +190,49 @@ and a real sleep timer, because this one runs all day on a battery.
 Presets ride your existing DPI ladder rather than rewriting all six stages, so
 the button on the mouse keeps working. Saved presets live in
 `~/.config/mchose/presets.conf`, plain text, and a name there shadows a built-in.
+On supported models a saved preset retains independent X/Y sensitivity. The
+configurator and Plasma widget identify active presets by comparing the current
+mouse settings, and show the current onboard profile separately. Supported
+Ultra-family mice expose the name stored in each onboard slot, so a profile
+imported from M HUB can be identified by its name.
+
+## Session service
+
+The Qt application, Plasma widget and CLI use the session service
+`org.mchose.Mouse` at `/org/mchose/Mouse`. The service keeps a cached JSON
+state and serializes operations, with a process lock shared by direct CLI
+invocations. The existing CLI falls back to direct access when the service is
+unavailable; `mchose --direct <command>` explicitly selects direct access.
+
+```sh
+systemctl --user status mchose.service
+journalctl --user -u mchose.service
+busctl --user call org.mchose.Mouse /org/mchose/Mouse org.mchose.Mouse GetStatus
+```
+
+### Using the official M HUB driver
+
+The Linux service and the official web driver both communicate with the mouse.
+Pause monitoring before connecting M HUB to the device:
+
+```sh
+mchose monitor pause
+# Use the official web driver, then close or disconnect that session.
+mchose monitor resume
+```
+
+The widget displays the last confirmed battery reading while paused. Direct
+CLI writes and background HID requests are suspended until monitoring resumes.
+Pause state persists across a service restart.
+
+Onboard profiles travel with the mouse between Linux and Windows. M HUB
+custom/cloud profiles and the Linux preset file are stored separately. An
+onboard profile imported through M HUB is recognized by its stored name when
+the firmware exposes it.
+
+Preferences live in `~/.config/mchose/preferences.json`. The service probes
+available HID nodes, prefers a wired device if present, and retries when no
+mouse responds.
 
 ## How it works
 
@@ -169,23 +272,42 @@ here is installed, but it cannot script anything and needs a browser open.
 
 **How do I set the polling rate to 8000 Hz on Linux?** `mchose rate 8000`.
 
-**Does it need root, or a background daemon?** Neither. The udev rule is
-installed once; after that everything runs as your user, and nothing stays
-resident.
+**Does it need root?** Installing the udev rule and system package needs
+administrator privileges. The session service, CLI, widget and configurator run
+as your user.
 
 **Will it work with Wayland / KDE / GNOME?** Yes. It talks to the mouse over
-hidraw and never touches the display server. The window is
-[egui](https://github.com/emilk/egui) and runs on both Wayland and X11.
+hidraw and never touches the display server. The Qt 6 window works with Wayland and X11. The battery widget integrates with
+Plasma 6.
 
-**Can it brick my mouse?** Nothing here writes firmware. The first write saves
-your original configuration and `mchose restore` puts it back.
+**What does a backup contain?** The settings commands operate on configuration
+reports. The first write saves a configuration backup. Export individual
+onboard profiles before experimenting with their settings. The raw command
+is intended for protocol diagnostics; a backup applies to the relevant model
+and profile and does not include M HUB cloud profiles or macro bodies.
+
+## Validation and limitations
+
+The Rust test suite contains 27 tests for protocol parsing, DPI writes,
+presets, performance mode, profile names, device selection and battery handling.
+The hardware results above were obtained with the L7 Ultra+. The physical
+suspend/resume cycle, battery alerts at genuinely low charge levels and
+additional remapping/processing settings still need coverage. Older L7 and G3
+models retain the original backend support; V3 hardware has not been tested
+by this fork.
+
+When the Ultra+ sleeps or its report channel returns empty responses, the
+service retries and the widget labels the cached battery as the last reading.
+Configuration writes wait for a matching read-back. Editing and recording
+advanced macros are currently outside the supported feature set.
 
 ## Contributing
 
-Adding a model is usually nothing more than confirming it answers. Run
-`mchose devices`, then `mchose info` and `mchose show`, and open an issue with
-the output plus `mchose log`. If the config block comes back with plausible DPI
-stages, it already works.
+For device support reports, provide the model, firmware version and connection
+type, together with the output of `mchose devices`, `mchose info` and
+`mchose show`. If protocol diagnostics are needed, review the output of
+`mchose log` before sharing it, because profile names and configuration data
+may appear there.
 
 ## Related
 
@@ -196,7 +318,9 @@ stages, it already works.
 
 ## Licence
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. The original backend is from [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux).
+Additional protocol facts were consulted in the [OpenMouse mouse-protocol](https://github.com/OpenMouse-Project/mouse-protocol)
+documentation and independently implemented in Rust.
 
 MCHOSE, M HUB and the model names are trademarks of their respective owner and
 are used here only to say which hardware this software talks to.

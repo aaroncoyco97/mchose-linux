@@ -77,7 +77,7 @@ pub fn family_of(node: &Node) -> Family {
 
 fn is_preferred_wired(node: &Node) -> bool {
     match family_of(node) {
-        Family::L7 => node.pid == 0x00b0,
+        Family::L7 => matches!(node.pid, 0x00b0 | 0x00b1 | 0x0011 | 0x1011 | 0x4015 | 0x4016 | 0x4018 | 0x4019 | 0x4021 | 0x4023),
         Family::G3 => node.pid == 0x418c,
         Family::V3 => !v3::is_dongle(node.pid),
     }
@@ -178,7 +178,7 @@ fn probe(dev: &HidRaw, family: Family, node: &Node) -> io::Result<Family> {
     match family {
         Family::L7 => {
             let id = proto::identity(dev)?;
-            if id.connect_mode == 1 && !id.connected {
+            if !is_preferred_wired(node) && !id.connected {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "receiver has no active mouse",
@@ -188,6 +188,9 @@ fn probe(dev: &HidRaw, family: Family, node: &Node) -> io::Result<Family> {
         }
         Family::G3 => {
             g3::version(dev)?;
+            if !is_preferred_wired(node) && g3::online(dev)? == 0 {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             logln!("device answered (G3 family)");
         }
         Family::V3 => {

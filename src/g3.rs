@@ -266,7 +266,7 @@ impl Config {
         self.dpi[i] == p.dpi
             && self.dpi_index == p.stage
             && RATES[self.rate as usize] == p.rate_hz
-            && self.lod == if p.lod == 0 { 1 } else { 2 }
+            && self.lod == if p.lod == 1 { 2 } else { 1 }
             && self.debounce_ms == p.debounce_ms
             && self.sleep_min == p.sleep_min
             && (self.sensor & 1 != 0) == p.angle_snap
@@ -276,11 +276,12 @@ impl Config {
     pub fn apply_preset(&mut self, p: &Preset) {
         let stage = (p.stage as usize).min(DPI_STAGES - 1);
         self.dpi[stage] = p.dpi.clamp(DPI_MIN, DPI_MAX);
+        self.dpi_count = self.dpi_count.max(stage as u8 + 1);
         self.dpi_index = stage as u8;
         if let Some(index) = RATES.iter().position(|r| *r == p.rate_hz) {
             self.rate = index as u8;
         }
-        self.lod = if p.lod == 0 { 1 } else { 2 };
+        self.lod = if p.lod == 1 { 2 } else { 1 };
         self.debounce_ms = p.debounce_ms;
         self.sleep_min = p.sleep_min;
         self.sensor = if p.angle_snap { self.sensor | 1 } else { self.sensor & !1 };

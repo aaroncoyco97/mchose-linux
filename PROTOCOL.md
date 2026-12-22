@@ -141,9 +141,10 @@ list per link. L7 Pro: `pids ["176", "4129", "4128"]`, `dpiMax 26000`,
 
 Six things the bundle does not say, found by driving the real mouse.
 
-**Game mode has its own command.** `0x11 0x02 <mode>` is what moves the `game`
-byte in `0x11 0x03`. The `gameMode` field inside `0x11 0x42` is something else
-and leaves that byte alone, so do not use it.
+**Game mode on the original L7 Pro has its own command.** `0x11 0x02 <mode>` moves the `game`
+byte in `0x11 0x03`. The Ultra family stores the responsiveness mode in
+the configuration sensor byte instead (see the extended mode notes below).
+`0x11 0x42` changes that setting.
 
 **`0x11 0x42` is not write-only after all.** Its ripple, angle-snap and motion
 sync arguments land in the config block's `sensor` byte (body offset 17) as
@@ -343,3 +344,99 @@ returns `0xFF` as its first payload byte, M HUB retries up to 5 times after
 The wire report-rate nibble reserves index `1` for 250 Hz, which M HUB skips
 in its 8K list `[125, 500, 1000, 2000, 4000, 8000]`: decode as
 `raw > 1 ? raw - 1 : raw` and encode as `idx > 0 ? idx + 1 : idx`.
+
+## L7 Ultra and L7 Ultra+ extended DPI
+
+The Ultra (mouse PID `00b1`) and Ultra+ (mouse PID `4016`) share an extended
+layout. The host PID can be the shared `1020` dongle, so identify the mouse via
+`0x11 0x06` before selecting the layout. The configuration's X values are six
+little-endian words at body bytes 4–15. Y values occupy body bytes 51–62.
+The dedicated long report command `0x40` uses the following payload (offsets
+include the command byte):
+
+| Offset | Field |
+|---|---|
+| 0 | Command 0x40 |
+| 1–2 | Wired and wireless active stage indices |
+| 3 | Preserved config byte 3 |
+| 4–15 | Six X DPI words, little-endian |
+| 16 | Number of enabled stages |
+| 17 | 0xFF |
+| 18–29 | Six Y DPI words, little-endian |
+
+Read back with `0x67` and compare both DPI tables, active stages and stage count.
+LOD indices 0, 1 and 2 correspond to 0.7, 1 and 2 mm. The lower two bits of the
+sensor byte carry the selected LOD on the Ultra family. The original L7 Pro
+implementation retains the historical local LOD tracking.
+
+Protocol data consulted from the [OpenMouse MCHOSE driver and model catalog](https://github.com/OpenMouse-Project/mouse-protocol).
+The extended paths still require physical verification with this Linux backend.
+
+
+### Physical Ultra+ read-back (22 December 2026)
+
+The 2.4 GHz receiver (5253:1020) reports mouse ID 3837:4016 and firmware
+5.34.5.0 in the device identity. The live configuration reported profile 2
+(zero-based), active stage 1, both X and Y 800 DPI, rate index 3 (2000 Hz),
+and a 0.7 mm LOD. The receiver's short identity response `0x03` carried a
+zero legacy game mode. The current implementation reads the Ultra performance mode from the configuration sensor byte.
+The sleeping mouse can return several consecutive empty `0x06` or `0x67`
+replies before returning valid data. The battery and configuration reads
+have been observed on real hardware. The long report `0x40` was also verified
+physically over the 2.4 GHz link, setting stage 1 to 1000 DPI X and 1200 DPI Y.
+The first write succeeded while its subsequent read-back returned empty frames.
+Reading later confirmed both values. The host now retries confirmation without
+resending the write.
+
+The short report `0x41 02 02` was also verified on the Ultra+ receiver:
+the active polling rate changed from 2000 Hz to 1000 Hz while the X/Y DPI
+values remained unchanged.
+
+A saved preset was physically reapplied after manually changing both the DPI
+and polling rate. The mouse restored the asymmetric 1000/1200 DPI and 1000 Hz,
+and the service correctly identified the matching preset. The saved file
+contained `dpi_y=1200` and `game_mode=0`; the latter field was left alone.
+
+The onboard profile switch was verified physically with `0x11 0x58 01` and
+`0x11 0x58 02`. Reading the configuration showed the requested profile,
+its own DPI, stage count, LOD and debounce settings, and the restored saved
+preset when switching back.
+
+
+### Ultra-family performance modes
+
+On the L7 Ultra and Ultra+, the upper two bits of configuration byte 17
+(sensor) represent the responsiveness mode. A zero value is treated as the
+factory Performance mode; values 1, 2 and 3 correspond to Performance, Gaming
+and Extreme. The actual Ultra+ report from this session contained `0xC0`,
+matching the Extreme selection displayed in M HUB.
+
+The short feature command `0x42` changes the mode at payload offset 7
+(counting the command byte as offset zero); send the current LOD index and
+preserve all other settings. For Ultra-family processing toggles, 0 preserves
+the setting, 1 enables it, and 2 disables it. Confirmation checks the new mode,
+LOD, processing flags and retained rotation in `0x67`.
+
+Protocol facts were consulted from [OpenMouse mouse-protocol](https://github.com/OpenMouse-Project/mouse-protocol).
+A physical Gaming-mode write on this receiver sent `0x42 00 00 00 00 00 00 02 00 00`. The sensor byte moved from 0xC0 to 0x80, while LOD, processing flags, DPI and polling remained intact. Performance mode (command byte 01) and Extreme mode (03) were also verified physically, with sensor byte 0x00 and 0xC0 respectively. In Performance mode the immediate subsequent status read temporarily returned an empty config, but the write confirmation had already read the correct sensor byte.
+
+Direct USB reading was also observed with host PID 3837:4016. The `0x06`
+link flags were 0x00 and the charging byte was 1. The service correctly
+selected wired mode even though the wireless-connected bit was clear.
+
+The wired DPI and polling writes were also verified: stage 0 changed to
+900 DPI X / 950 DPI Y and the wired rate to 1000 Hz. Returning the same stage
+to 800/800 DPI and the wired rate to 2000 Hz restored the pre-test values.
+The rate byte changed for the wired link only; the wireless rate remained
+2000 Hz during this test.
+
+Onboard profile names can be requested with long report `0x12`, command
+`0x68`, followed by the zero-based slot. The reply starts with the same slot
+and contains the NUL-terminated UTF-8 name. This is a read-only query; it does
+not switch the current profile. The parser checks the echoed slot and handles
+empty names. A physical read of slot 2 returned a custom name followed by two numerical metadata fields (for example, `example profile$1$12345678`) as its UTF-8 name. M HUB appends two numerical metadata fields separated by dollar signs. The display decoder removes those fields while preserving the visible custom profile name.
+
+M HUB interoperability was verified by pausing Linux monitoring, changing LOD
+from 0.7 to 1 mm in M HUB, and resuming monitoring. The sensor byte read 0xC1
+on USB. Sending `0x42 00 00 00 00 00 00 00 00 00` from the Linux CLI restored
+LOD 0.7 mm and sensor byte 0xC0, retaining Extreme mode and the full profile name.

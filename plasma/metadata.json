@@ -1,0 +1,15 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "org.mchose.battery",
+        "Name": "MCHOSE Mouse Battery",
+        "Name[es]": "Batería del mouse MCHOSE",
+        "Description": "Battery, connection and settings for MCHOSE mice",
+        "Description[es]": "Batería, conexión y configuración de los mouse MCHOSE",
+        "Icon": "input-mouse",
+        "Category": "System Information",
+        "License": "MIT",
+        "Version": "0.1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
