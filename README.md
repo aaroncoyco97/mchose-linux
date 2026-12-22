@@ -17,6 +17,12 @@
 
 This is a Linux-focused fork of [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux). It keeps the original Rust device support and adds a Qt 6 desktop configurator, a user-session D-Bus service, and a Plasma 6 widget. The goal is to make the everyday mouse controls available from Linux while keeping settings stored on the mouse usable across Linux and Windows.
 
+<p align="center">
+  <img src="docs/images/mchose-ui-render.jpg" alt="Illustrative render of the MCHOSE Mouse Linux configurator showing an L7 Ultra+ status, performance controls, and the Plasma battery widget" width="900">
+  <br>
+  <sub>Illustrative UI render based on the implemented controls; this is not a screenshot of the running application.</sub>
+</p>
+
 ## What you can do
 
 | Area | Available controls |
