@@ -15,7 +15,7 @@
 > **Unofficial community project.** This software is not made by, affiliated
 > with, or endorsed by MCHOSE. MCHOSE and M HUB are trademarks of their owner.
 
-This is a Linux-focused fork of [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux). It keeps the original Rust device support and adds a Qt 6 and KDE Kirigami desktop configurator, a user-session D-Bus service, and a Plasma 6 widget. The goal is to make the everyday mouse controls available from Linux while keeping settings stored on the mouse usable across Linux and Windows. On Plasma, the configurator follows your desktop theme, color scheme and icons.
+This is a Linux-focused fork of [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux). It keeps the original Rust device support and adds a Qt 6 and KDE Kirigami desktop configurator, a user-session D-Bus service, and a Plasma 6 widget. The goal is to make the everyday mouse controls available from Linux while keeping settings stored on the mouse usable across Linux and Windows. On Plasma, the configurator follows your desktop theme, color scheme and icons. The GNOME pilot adds a GTK 4 and libadwaita configurator for daily controls.
 
 <p align="center">
   <picture>
@@ -57,17 +57,14 @@ The L7 Ultra+ validation covered DPI (including X/Y), polling rate, battery and 
 
 ### Arch Linux and CachyOS
 
-Build and install the package from this fork:
+Choose the desktop packages for the same version:
 
-```sh
-git clone https://github.com/aaroncoyco97/mchose-linux.git
-cd mchose-linux
-mkdir -p target/package-build target/packages
-BUILDDIR="$PWD/target/package-build" PKGDEST="$PWD/target/packages" makepkg -si
-systemctl --user enable --now mchose.service
-```
+| Desktop | Packages | Launcher |
+| --- | --- | --- |
+| Plasma | `mchose-linux-core`, `mchose-linux-qt`, `mchose-linux` | MCHOSE Mouse |
+| GNOME (pilot) | `mchose-linux-core`, `mchose-linux-gnome` | MCHOSE Mouse (GNOME) |
 
-Reconnect the mouse or receiver after the first installation so the udev permissions take effect. To launch the configurator, open **MCHOSE Mouse** from the application menu or run `mchose-gui`. Full package and source-install instructions are in [Installation](docs/INSTALL.md).
+The GTK 4 and libadwaita pilot shows battery, charging, connection and active DPI. It can set DPI X/Y, active and enabled DPI stages, polling rate, and select an onboard profile on L7 models. All desktops use the same mouse service. See [Installation](docs/INSTALL.md) for local packages and upgrades.
 
 ### Other Linux distributions
 
@@ -118,7 +115,7 @@ The app itself runs as the logged-in user. It does not require a root service.
 
 Issues and pull requests are welcome. For a hardware report, include the exact model, firmware, connection type, and output from `mchose devices`, `mchose info`, and `mchose show`. Review `mchose log` output before sharing it because it can include configuration data and onboard profile names.
 
-The GitHub Actions workflow builds the Arch package in a clean Arch container and runs the Rust test suite. To run the Rust tests locally:
+The GitHub Actions workflow builds the split packages in a clean Arch container and runs the Rust test suite. To run the Rust tests locally:
 
 ```sh
 cargo test --locked
