@@ -1,7 +1,11 @@
 //! Session D-Bus endpoint. A single event loop serializes CLI operations and
 //! refreshes, with a filesystem lock shared by direct CLI invocations.
 
-use crate::{device, status};
+use crate::{
+    device,
+    hidraw::{HidRaw, Node},
+    proto, status,
+};
 use libc::{c_char, c_int, c_void};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,7 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
     time::{Duration, Instant},
@@ -19,6 +23,7 @@ use std::{
 const NAME: &CStr = c"org.mchose.Mouse";
 const PATH: &CStr = c"/org/mchose/Mouse";
 const INTERFACE: &CStr = NAME;
+const RECEIVER_WAKE_INTERVAL: Duration = Duration::from_secs(2);
 const INTROSPECTION: &str = r#"<node>
   <interface name="org.mchose.Mouse">
     <method name="GetStatus"><arg type="s" direction="out"/></method>
@@ -124,6 +129,10 @@ impl Drop for Connection {
 }
 
 pub fn hid_lock() -> io::Result<File> {
+    lock_hid(libc::LOCK_EX)
+}
+
+fn lock_hid(operation: c_int) -> io::Result<File> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::log::path().parent().unwrap().to_path_buf());
@@ -136,7 +145,7 @@ pub fn hid_lock() -> io::Result<File> {
         .mode(0o600)
         .open(dir.join("mchose-hid.lock"))?;
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
             return Ok(file);
         }
         let error = io::Error::last_os_error();
@@ -361,6 +370,18 @@ fn battery_warning_level(battery: u64, charging: bool, notified: u8) -> Option<u
     (level > notified).then_some(level)
 }
 
+/// Prefer the normal discovery flow if another candidate could be active.
+fn recovery_receiver<'a>(state: &Value, candidates: &'a [Node]) -> Option<&'a Path> {
+    if state["paused"] == true || (state["connected"] == true && state["config_available"] == true)
+    {
+        return None;
+    }
+    match candidates {
+        [node] if device::is_l7_receiver(node) => Some(&node.dev),
+        _ => None,
+    }
+}
+
 struct Service {
     bus: *mut Bus,
     cached: Value,
@@ -374,13 +395,42 @@ struct Service {
 
 impl Service {
     fn refresh(&mut self) {
-        let mut state = match hid_lock() {
+        let state = match hid_lock() {
             Ok(_lock) if monitor_paused() => paused_status(),
             Ok(_lock) => status::snapshot(None),
             Err(error) => json!({"connected": false, "error": error.to_string()}),
         };
+        self.publish(state);
+    }
+
+    fn probe_receiver(&mut self, path: &Path) {
+        self.next_refresh = Instant::now() + RECEIVER_WAKE_INTERVAL;
+        let state = {
+            let Ok(_lock) = lock_hid(libc::LOCK_EX | libc::LOCK_NB) else {
+                return;
+            };
+            if monitor_paused() {
+                return;
+            }
+            let ready = HidRaw::open(path).and_then(|dev| proto::receiver_config_ready(&dev));
+            if !matches!(ready, Ok(true)) {
+                return;
+            }
+            status::snapshot(None)
+        };
+        self.publish(state);
+    }
+
+    fn publish(&mut self, mut state: Value) {
+        let needs_device = state["connected"] != true || state["config_available"] != true;
+        let candidates = if needs_device {
+            device::candidates().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if state["connected"] != true {
-            retain_last_battery(&mut state, &self.cached, &nodes());
+            let present: Vec<_> = candidates.iter().map(|node| node.dev.clone()).collect();
+            retain_last_battery(&mut state, &self.cached, &present);
         }
         if state != self.cached {
             self.cached = state;
@@ -398,14 +448,14 @@ impl Service {
             }
         }
         self.notify();
-        let interval = if self.cached["paused"] == true
-            || (self.cached["connected"] == true && self.cached["config_available"] == true)
-        {
-            self.preferences.interval_seconds
+        let interval = if self.cached["paused"] == true || !needs_device {
+            Duration::from_secs(self.preferences.interval_seconds)
+        } else if recovery_receiver(&self.cached, &candidates).is_some() {
+            RECEIVER_WAKE_INTERVAL
         } else {
-            10
+            Duration::from_secs(10)
         };
-        self.next_refresh = Instant::now() + Duration::from_secs(interval);
+        self.next_refresh = Instant::now() + interval;
     }
 
     fn notify(&mut self) {
@@ -570,14 +620,6 @@ fn suspended_seconds() -> i64 {
     boot.tv_sec - mono.tv_sec
 }
 
-fn nodes() -> Vec<PathBuf> {
-    device::candidates()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|node| node.dev)
-        .collect()
-}
-
 pub fn serve() -> io::Result<()> {
     let bus = Connection::open()?;
     let mut service = Service {
@@ -600,25 +642,34 @@ pub fn serve() -> io::Result<()> {
         )
     })?;
     check(unsafe { sd_bus_request_name(bus.0, NAME.as_ptr(), 0) })?;
-    let mut known_nodes = nodes();
+    let mut known_nodes = Vec::new();
     let mut suspend = suspended_seconds();
     loop {
         service
             .applications
             .retain_mut(|child| child.try_wait().ok().flatten().is_none());
-        let current_nodes = nodes();
+        let candidates = device::candidates().unwrap_or_default();
+        let current_nodes: Vec<_> = candidates.iter().map(|node| node.dev.clone()).collect();
         let current_suspend = suspended_seconds();
-        if Instant::now() >= service.next_refresh
-            || monitor_paused() != (service.cached["paused"] == true)
+        if monitor_paused() != (service.cached["paused"] == true)
             || current_nodes != known_nodes
             || (suspend - current_suspend).abs() > 1
         {
             service.refresh();
             known_nodes = current_nodes;
             suspend = current_suspend;
+        } else if Instant::now() >= service.next_refresh {
+            match recovery_receiver(&service.cached, &candidates) {
+                Some(path) => service.probe_receiver(path),
+                None => service.refresh(),
+            }
         }
         if check(unsafe { sd_bus_process(bus.0, ptr::null_mut()) })? == 0 {
-            check(unsafe { sd_bus_wait(bus.0, 2_000_000) })?;
+            let wait = service
+                .next_refresh
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2));
+            check(unsafe { sd_bus_wait(bus.0, wait.as_micros() as u64) })?;
         }
     }
 }
@@ -654,5 +705,30 @@ mod tests {
         let mut unplugged = json!({"connected": false});
         retain_last_battery(&mut unplugged, &still_sleeping, &[]);
         assert!(unplugged["last_battery"].is_null());
+    }
+
+    #[test]
+    fn wake_probe_only_targets_a_single_l7_receiver_when_status_is_unavailable() {
+        let node = |pid| Node {
+            dev: PathBuf::from("/dev/hidraw8"),
+            vid: 0x5253,
+            pid,
+            name: String::new(),
+            descriptor: vec![0xb1, 0x02],
+        };
+        let sleeping = json!({"connected": false, "config_available": false});
+        let awake = json!({"connected": true, "config_available": true});
+        let pending = json!({"connected": true, "config_available": false});
+        let receiver = [node(0x1020)];
+        assert_eq!(
+            recovery_receiver(&sleeping, &receiver),
+            Some(Path::new("/dev/hidraw8"))
+        );
+        assert!(recovery_receiver(&pending, &receiver).is_some());
+        assert!(recovery_receiver(&awake, &receiver).is_none());
+        assert!(recovery_receiver(&paused_status(), &receiver).is_none());
+        assert!(recovery_receiver(&sleeping, &[node(0x4016)]).is_none());
+        assert!(recovery_receiver(&sleeping, &[]).is_none());
+        assert!(recovery_receiver(&sleeping, &[node(0x1020), node(0x4016)]).is_none());
     }
 }

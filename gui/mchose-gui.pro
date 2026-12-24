@@ -1,4 +1,4 @@
-QT += quick quickcontrols2 dbus
+QT += quick quickcontrols2 dbus widgets
 CONFIG += c++17
 TARGET = mchose-gui
 SOURCES += main.cpp

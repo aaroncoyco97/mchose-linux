@@ -22,10 +22,19 @@ Tested on CachyOS with Plasma 6, firmware 5.34.5.0, using both USB and 2.4 GHz r
 - Independent X/Y DPI writes, polling-rate writes, stage selection, and read-back
 - Performance, Gaming, and Extreme modes
 - LOD changes and preservation of unrelated settings
+- Receiver firmware 5.7.6.0 shown in the configurator over 2.4 GHz
+- Sensor rotation set to +5°, −5° and back to 0° from the configurator over 2.4 GHz, retaining the onboard profile, LOD and performance mode
+- Sensor rotation set to −5° and back to 0° over USB, followed by return to 2.4 GHz
 - Onboard profile switching and reading the stored name `best settings`
+- Renamed the first onboard slot to `Montaña` from the configurator while `best settings` stayed active
+- Previewed a real M HUB export next to `best settings` in the configurator
+- Applied a real M HUB export to the first onboard slot over 2.4 GHz, saved its previous configuration, and confirmed the return to `best settings`
+- Restored the first onboard slot over 2.4 GHz. Its full 63-byte configuration matched the original backup, and `best settings` returned with the same configuration as before the restore.
 - Saving and applying Linux presets
 - Pause/resume around the official M HUB web driver
-- Plasma widget state and desktop notification delivery
+- Plasma widget state, opening the configurator from the widget, and desktop notification delivery
+- Configurator and widget state recovery after system suspend/resume
+- Configurator and widget resynchronized automatically in about five seconds after moving the sleeping mouse over 2.4 GHz on 0.1.0-16
 
 ### MCHOSE G3 V2
 
@@ -34,7 +43,7 @@ The G3 transport and core configuration were validated on a wired G3 V2 and its 
 ## Not yet physically verified
 
 - V3-family hardware
-- A complete physical system suspend/resume cycle
+- Renaming a profile with existing M HUB cloud metadata
 - Low-battery notification thresholds at an actual battery charge below 20% and 10%
 - Every supported button assignment and processing control across all models and firmware
 

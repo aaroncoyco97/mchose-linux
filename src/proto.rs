@@ -26,6 +26,7 @@ fn pace() {
 
 pub const REPORT_SHORT: u8 = 0x11; // 20 payload bytes
 pub const REPORT_LONG: u8 = 0x12; // 64 payload bytes
+pub const L7_ULTRA_PLUS_PID: u16 = 0x4016;
 
 pub fn payload_len(report: u8) -> usize {
     match report {
@@ -59,10 +60,19 @@ pub fn send(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<()> {
 /// Send a command and read the reply back. Retries while the echoed command
 /// byte does not match, the way the vendor driver does.
 pub fn request(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<Vec<u8>> {
+    request_with_attempts(dev, report, body, 6)
+}
+
+fn request_with_attempts(
+    dev: &HidRaw,
+    report: u8,
+    body: &[u8],
+    attempts: u64,
+) -> io::Result<Vec<u8>> {
     let len = payload_len(report);
     let command = *body.first().ok_or(io::ErrorKind::InvalidInput)?;
     let mut last = Vec::new();
-    for attempt in 0..6 {
+    for attempt in 0..attempts {
         send(dev, report, body)?;
         sleep(Duration::from_millis(20));
         let mut buf = vec![0u8; len + 1];
@@ -85,7 +95,9 @@ pub fn request(dev: &HidRaw, report: u8, body: &[u8]) -> io::Result<Vec<u8>> {
             hex(&buf)
         );
         last = buf;
-        sleep(Duration::from_millis(30 * (attempt + 1)));
+        if attempt + 1 < attempts {
+            sleep(Duration::from_millis(30 * (attempt + 1)));
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -127,34 +139,41 @@ pub struct Identity {
 /// the tell, so ask again rather than report a mouse that is nowhere.
 pub fn identity(dev: &HidRaw) -> io::Result<Identity> {
     for _ in 0..8 {
-        let d = request(dev, REPORT_SHORT, &[0x06])?;
-        if d.len() < 11 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "short identity reply"));
+        if let Some(identity) = decode_identity(&request(dev, REPORT_SHORT, &[0x06])?)? {
+            return Ok(identity);
         }
-        if u16le(&d, 0) == 0 {
-            sleep(Duration::from_millis(120));
-            continue;
-        }
-        let flags = d[8];
-        if d[9] > 100 || !crate::device::VENDORS.contains(&u16le(&d, 0)) {
-            sleep(Duration::from_millis(120));
-            continue;
-        }
-        let (connect_mode, connected) = decode_link(u16le(&d, 2), flags);
-        return Ok(Identity {
-            vid: u16le(&d, 0),
-            pid: u16le(&d, 2),
-            firmware: u32::from_le_bytes([d[4], d[5], d[6], d[7]]),
-            connect_mode,
-            connected,
-            battery: d[9],
-            charging: d[10],
-        });
+        sleep(Duration::from_millis(120));
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         "the mouse keeps answering an empty identity. Is the dongle seated?",
     ))
+}
+
+fn decode_identity(data: &[u8]) -> io::Result<Option<Identity>> {
+    if data.len() < 11 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short identity reply"));
+    }
+    let vid = u16le(data, 0);
+    if data[9] > 100 || !crate::device::VENDORS.contains(&vid) {
+        return Ok(None);
+    }
+    let pid = u16le(data, 2);
+    let (connect_mode, connected) = decode_link(pid, data[8]);
+    Ok(Some(Identity {
+        vid, pid, firmware: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+        connect_mode, connected, battery: data[9], charging: data[10],
+    }))
+}
+
+/// Check a sleeping receiver without the normal nested retries.
+pub(crate) fn receiver_config_ready(dev: &HidRaw) -> io::Result<bool> {
+    let identity = decode_identity(&request_with_attempts(dev, REPORT_SHORT, &[0x06], 1)?)?;
+    if !identity.is_some_and(|identity| identity.connected) {
+        return Ok(false);
+    }
+    let reply = request_with_attempts(dev, REPORT_LONG, &[0x67], 1)?;
+    Ok(Config::from_reply(&reply)?.is_some())
 }
 
 /// Read `0x11 0x04`, the firmware version string.
@@ -165,6 +184,23 @@ pub fn version_string(dev: &HidRaw) -> io::Result<String> {
     }
     let n = (d[0] as usize).min(d.len() - 1);
     Ok(String::from_utf8_lossy(&d[1..1 + n]).trim_end_matches('\0').to_string())
+}
+
+/// Query the separate version string on the L7 Ultra+ receiver.
+pub fn receiver_version_string(dev: &HidRaw, id: &Identity) -> Option<String> {
+    if id.pid != L7_ULTRA_PLUS_PID || id.connect_mode != 1 || !id.connected {
+        return None;
+    }
+    let reply = request(dev, REPORT_SHORT, &[0x04, 0xaa]).ok()?;
+    decode_receiver_version(&reply).map(str::to_owned)
+}
+
+fn decode_receiver_version(reply: &[u8]) -> Option<&str> {
+    let (&length, payload) = reply.split_first()?;
+    let version = std::str::from_utf8(payload.get(..usize::from(length))?)
+        .ok()?
+        .trim_end_matches('\0');
+    (!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_graphic())).then_some(version)
 }
 
 // ------------------------------------------------------------------ config
@@ -193,14 +229,8 @@ impl Config {
     /// still answers short reports. Retry before treating it as unavailable.
     pub fn read(dev: &HidRaw) -> io::Result<Self> {
         for attempt in 0..8 {
-            let d = request(dev, REPORT_LONG, &[0x67])?;
-            if d.len() < 63 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "short config reply"));
-            }
-            if (50..=42000).contains(&u16le(&d, 4)) {
-                let mut body = [0u8; 63];
-                body.copy_from_slice(&d[..63]);
-                return Ok(Self { body });
+            if let Some(config) = Self::read_once(dev)? {
+                return Ok(config);
             }
 
             if attempt < 7 {
@@ -211,6 +241,23 @@ impl Config {
             io::ErrorKind::InvalidData,
             "The mouse has not returned a live configuration. Move the mouse to wake it and retry.",
         ))
+    }
+
+    /// Take one config sample so slot transitions can pace their own reads.
+    pub(crate) fn read_once(dev: &HidRaw) -> io::Result<Option<Self>> {
+        Self::from_reply(&request(dev, REPORT_LONG, &[0x67])?)
+    }
+
+    fn from_reply(reply: &[u8]) -> io::Result<Option<Self>> {
+        if reply.len() < 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short config reply"));
+        }
+        if !(50..=42000).contains(&u16le(reply, 4)) {
+            return Ok(None);
+        }
+        let mut body = [0; 63];
+        body.copy_from_slice(&reply[..63]);
+        Ok(Some(Self { body }))
     }
 
     /// The four performance flags `0x11 0x42` sets also land in this byte, so
@@ -289,8 +336,12 @@ impl Config {
         self.body[2] = (v << 4) | (self.body[2] & 0x0F);
     }
     pub fn set_dpi_stage(&mut self, v: u8) {
-        self.body[1] = (self.body[1] & 0xF0) | (v & 0x0F);
-        self.body[2] = (self.body[2] & 0xF0) | (v & 0x0F);
+        self.set_dpi_stages(v, v);
+    }
+
+    pub fn set_dpi_stages(&mut self, wired: u8, wireless: u8) {
+        self.body[1] = (self.body[1] & 0xF0) | (wired & 0x0F);
+        self.body[2] = (self.body[2] & 0xF0) | (wireless & 0x0F);
     }
 
     pub fn dpi(&self, stage: usize) -> u16 {
@@ -314,16 +365,18 @@ impl Config {
             self.write(dev)?;
             return confirm(dev, self);
         }
-        let count = self.enabled_stages();
         let payload = self.dpi_payload()?;
         send(dev, REPORT_LONG, &payload)?;
-        confirm_where(dev, "DPI settings", |got| {
-            got.wired_dpi_stage() == self.wired_dpi_stage()
-                && got.wireless_dpi_stage() == self.wireless_dpi_stage()
-                && got.enabled_stages() == count
-                && got.body[4..16] == self.body[4..16]
-                && got.body[51..63] == self.body[51..63]
-        })
+        confirm_where(dev, "DPI settings", |got| self.dpi_matches(got))
+    }
+
+    pub(crate) fn dpi_matches(&self, other: &Config) -> bool {
+        self.profile() == other.profile()
+            && self.wired_dpi_stage() == other.wired_dpi_stage()
+            && self.wireless_dpi_stage() == other.wireless_dpi_stage()
+            && self.enabled_stages() == other.enabled_stages()
+            && self.body[4..16] == other.body[4..16]
+            && self.body[51..63] == other.body[51..63]
     }
 
     fn dpi_payload(&self) -> io::Result<[u8; 30]> {
@@ -377,6 +430,12 @@ impl Config {
     pub fn rotate(&self) -> u8 {
         self.body[49]
     }
+
+    /// The L7 Ultra+ panel uses a signed degree value from -30 to +30.
+    pub fn ultra_plus_rotation_degrees(&self) -> Option<i8> {
+        let angle = self.rotate() as i8;
+        (-30..=30).contains(&angle).then_some(angle)
+    }
 }
 
 // ------------------------------------------------------------- performance
@@ -429,6 +488,31 @@ pub fn basics(dev: &HidRaw) -> io::Result<(u16, u16, u8, u8)> {
 
 /// Read the name of an onboard profile without switching to it.
 pub fn profile_name(dev: &HidRaw, index: u8) -> io::Result<String> {
+    Ok(read_profile_name(dev, index)?.display(index))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProfileName {
+    pub label: String,
+    suffix: String,
+}
+
+impl ProfileName {
+    pub fn display(&self, index: u8) -> String {
+        let label = self.label.trim();
+        if let Some(suffix) = label.strip_prefix("默认板载") {
+            if suffix.is_empty() {
+                return format!("Default onboard {}", index + 1);
+            }
+            if suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return format!("Default onboard {suffix}");
+            }
+        }
+        label.to_owned()
+    }
+}
+
+pub fn read_profile_name(dev: &HidRaw, index: u8) -> io::Result<ProfileName> {
     if index > 2 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -436,36 +520,72 @@ pub fn profile_name(dev: &HidRaw, index: u8) -> io::Result<String> {
     decode_profile_name(&reply, index)
 }
 
-fn decode_profile_name(reply: &[u8], index: u8) -> io::Result<String> {
+fn decode_profile_name(reply: &[u8], index: u8) -> io::Result<ProfileName> {
     if reply.first() != Some(&index) || reply.len() < 2 {
         return Err(io::Error::other("Profile name reply did not match the requested slot"));
     }
     let name = reply[1..].split(|byte| *byte == 0).next().unwrap_or_default();
     let name = std::str::from_utf8(name)
-        .map_err(|_| io::Error::other("Invalid UTF-8 profile name"))?
-        .trim();
-    if name.is_empty() || name.chars().any(char::is_control) {
+        .map_err(|_| io::Error::other("Invalid UTF-8 profile name"))?;
+    let (label, suffix) = split_profile_name(name);
+    if label.trim().is_empty() || name.chars().any(char::is_control) {
         return Err(io::Error::other("Profile name unavailable"));
     }
-    // M HUB appends numeric cloud metadata to downloaded profile names.
-    // Strip the two numeric suffixes while preserving dollars in the name.
-    let mut fields = name.rsplitn(3, '$');
+    Ok(ProfileName {
+        label: label.to_owned(),
+        suffix: suffix.to_owned(),
+    })
+}
+
+/// M HUB appends two numeric fields to a name. Keep that suffix byte-for-byte.
+fn split_profile_name(name: &str) -> (&str, &str) {
+    let mut fields = name.trim_end().rsplitn(3, '$');
     let numeric = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
-    let name = match (fields.next(), fields.next(), fields.next()) {
+    match (fields.next(), fields.next(), fields.next()) {
         (Some(id), Some(source), Some(label))
-            if numeric(id) && numeric(source) && !label.trim().is_empty() => label.trim(),
-        _ => name,
-    };
-    // Factory names can include the original Chinese label.
-    if let Some(suffix) = name.strip_prefix("默认板载") {
-        if suffix.is_empty() {
-            return Ok(format!("Default onboard {}", index + 1));
-        }
-        if suffix.chars().all(|ch| ch.is_ascii_digit()) {
-            return Ok(format!("Default onboard {suffix}"));
+            if numeric(id) && numeric(source) => name.split_at(label.len()),
+        _ => (name, ""),
+    }
+}
+
+fn profile_rename_payload(index: u8, name: &str, suffix: &str) -> io::Result<Vec<u8>> {
+    if index > 2 || name.trim().is_empty() || name.encode_utf16().count() > 15
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use a profile name of 1–15 characters without control characters"));
+    }
+    if !split_profile_name(name).1.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "The profile name cannot end in two dollar-separated numbers"));
+    }
+    if name.len() + suffix.len() + 3 > payload_len(REPORT_LONG) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "The profile name is too long to store with its existing metadata"));
+    }
+    let mut payload = vec![0x59, index];
+    payload.extend_from_slice(name.as_bytes());
+    payload.extend_from_slice(suffix.as_bytes());
+    payload.push(0);
+    Ok(payload)
+}
+
+/// Rename one L7 Ultra+ slot without switching profiles. Retry only reads.
+pub fn rename_ultra_plus_profile(dev: &HidRaw, index: u8, name: &str) -> io::Result<()> {
+    let current = read_profile_name(dev, index)?;
+    let payload = profile_rename_payload(index, name, &current.suffix)?;
+    if current.label == name {
+        return Ok(());
+    }
+    let active = Config::read(dev)?.profile();
+    send(dev, REPORT_LONG, &payload)?;
+    for attempt in 1..=5 {
+        sleep(Duration::from_millis(120 * attempt));
+        if read_profile_name(dev, index).is_ok_and(|updated| {
+            updated.label == name && updated.suffix == current.suffix
+        }) {
+            confirm_where(dev, "active profile preservation", |config| config.profile() == active)?;
+            return Ok(());
         }
     }
-    Ok(name.to_owned())
+    Err(io::Error::other("Write sent, but the new profile name and its metadata could not be confirmed. Refresh before retrying."))
 }
 
 /// `0x11 0x58`.
@@ -637,7 +757,7 @@ pub struct Model {
 
 pub fn model(pid: u16) -> Model {
     let (name, dpi_max, lod_base, axes, readable_lod) = match pid {
-        0x4016 => ("MCHOSE L7 Ultra+", 42000, 0, true, true),
+        L7_ULTRA_PLUS_PID => ("MCHOSE L7 Ultra+", 42000, 0, true, true),
         0x00b1 => ("MCHOSE L7 Ultra", 42000, 0, true, true),
         0x4015 => ("MCHOSE L7 Pro+", 26000, 1, false, true),
         0x00b0 => ("MCHOSE L7 Pro", 26000, 0, false, false),
@@ -678,11 +798,13 @@ pub fn current_mode(dev: &HidRaw, model: Model, config: &Config) -> Option<u8> {
 
 /// Build the performance report. For each toggle, zero preserves the existing
 /// setting, one turns it on and two turns it off. LOD is always explicit.
+/// Rotation has a separate write flag so an explicit zero can reset the angle.
 fn performance_payload(
     before: &Config,
     lod: u8,
     flags: (bool, bool, bool),
     mode: Option<u8>,
+    rotation: Option<i8>,
 ) -> [u8; 10] {
     let previous = before.perf_flags();
     let toggle = |old: bool, new: bool| {
@@ -697,8 +819,8 @@ fn performance_payload(
         0,
         0,
         mode.unwrap_or(0),
-        0,
-        0,
+        u8::from(rotation.is_some()),
+        rotation.unwrap_or_default() as u8,
     ]
 }
 
@@ -722,18 +844,80 @@ pub fn set_model_performance(
         return set_flags_from(dev, before, lod, flags.0, flags.1, flags.2);
     }
 
-    let wanted_mode = model.axes.then(|| mode.unwrap_or(before.performance_mode()));
-    if model.current_lod(before) == lod && before.perf_flags() == flags
-        && wanted_mode.is_none_or(|mode| mode == before.performance_mode()) {
-        return Ok(());
+    apply_readable_performance(model, before, lod, flags, mode, |config, mode| {
+        write_model_performance(dev, model, config, lod, flags, mode)
+    })
+}
+
+fn apply_readable_performance(
+    model: Model,
+    before: &Config,
+    lod: u8,
+    flags: (bool, bool, bool),
+    mode: Option<u8>,
+    mut write: impl FnMut(&Config, Option<u8>) -> io::Result<Config>,
+) -> io::Result<()> {
+    let changed_mode = mode.filter(|mode| *mode != before.performance_mode());
+    let changed_sensor = model.current_lod(before) != lod || before.perf_flags() != flags;
+    // M HUB sends mode and sensor edits independently. A combined report can
+    // leave the LOD unchanged, even when the mode byte repeats the current mode.
+    if changed_sensor {
+        let current = write(before, None)?;
+        if changed_mode.is_some() {
+            write(&current, changed_mode)?;
+        }
+    } else if changed_mode.is_some() {
+        write(before, changed_mode)?;
     }
-    let payload = performance_payload(before, lod, flags, mode);
+    Ok(())
+}
+
+fn write_model_performance(
+    dev: &HidRaw,
+    model: Model,
+    before: &Config,
+    lod: u8,
+    flags: (bool, bool, bool),
+    mode: Option<u8>,
+) -> io::Result<Config> {
+    let wanted_mode = model.axes.then(|| mode.unwrap_or(before.performance_mode()));
+    let payload = performance_payload(before, lod, flags, mode, None);
     send(dev, REPORT_SHORT, &payload)?;
     confirm_where(dev, "sensor performance settings", |got| {
-        model.current_lod(got) == lod
+        got.profile() == before.profile()
+            && model.current_lod(got) == lod
             && got.perf_flags() == flags
             && wanted_mode.is_none_or(|mode| got.performance_mode() == mode)
             && got.rotate() == before.rotate()
+    })
+}
+
+pub fn set_ultra_plus_rotation(
+    dev: &HidRaw,
+    pid: u16,
+    before: &Config,
+    angle: i8,
+) -> io::Result<()> {
+    if pid != L7_ULTRA_PLUS_PID || !(-30..=30).contains(&angle) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid or unsupported sensor rotation"));
+    }
+    if before.ultra_plus_rotation_degrees() == Some(angle) {
+        return Ok(());
+    }
+    let model = model(pid);
+    let lod = model.current_lod(before);
+    if model.lod_label(lod).is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid lift-off index"));
+    }
+    let flags = before.perf_flags();
+    let payload = performance_payload(before, lod, flags, None, Some(angle));
+    send(dev, REPORT_SHORT, &payload)?;
+    confirm_where(dev, "sensor rotation", |got| {
+        got.ultra_plus_rotation_degrees() == Some(angle)
+            && got.profile() == before.profile()
+            && got.performance_mode() == before.performance_mode()
+            && got.perf_flags() == flags
+            && model.current_lod(got) == lod
     })?;
     Ok(())
 }
@@ -762,6 +946,29 @@ pub fn set_button(dev: &HidRaw, index: usize, kind: u8, value: u32) -> io::Resul
 #[cfg(test)]
 mod enhanced_tests {
     use super::*;
+
+    #[test]
+    fn receiver_version_reply_rejects_missing_or_invalid_data() {
+        assert_eq!(decode_receiver_version(b"\x075.7.6.0\x00\x00"), Some("5.7.6.0"));
+        assert_eq!(decode_receiver_version(b"\x075.7"), None);
+        assert_eq!(decode_receiver_version(b"\x03\x00\x00\x00"), None);
+        assert_eq!(decode_receiver_version(b"\x03\x01.0"), None);
+        assert_eq!(decode_receiver_version(&[1, 0xff]), None);
+    }
+
+    #[test]
+    fn ultra_plus_rotation_interprets_signed_degrees_in_range() {
+        let mut config = Config { body: [0; 63] };
+        for (raw, degrees) in [(0, 0), (5, 5), (251, -5), (30, 30), (226, -30)] {
+            config.body[49] = raw;
+            assert_eq!(config.ultra_plus_rotation_degrees(), Some(degrees));
+        }
+        for raw in [31, 225, 128] {
+            config.body[49] = raw;
+            assert_eq!(config.ultra_plus_rotation_degrees(), None);
+        }
+    }
+
     #[test]
     fn ultra_plus_capabilities() {
         let m = model(0x4016);
@@ -799,19 +1006,53 @@ mod enhanced_tests {
     fn profile_names_preserve_custom_names_and_validate_slot() {
         let mut reply = vec![2];
         reply.extend_from_slice(b"best settings\0");
-        assert_eq!(decode_profile_name(&reply, 2).unwrap(), "best settings");
+        assert_eq!(decode_profile_name(&reply, 2).unwrap().display(2), "best settings");
         let mut cloud = vec![2];
         cloud.extend_from_slice(b"best settings$1$12345678\0");
-        assert_eq!(decode_profile_name(&cloud, 2).unwrap(), "best settings");
+        let cloud = decode_profile_name(&cloud, 2).unwrap();
+        assert_eq!(cloud.display(2), "best settings");
+        assert_eq!(cloud.suffix, "$1$12345678");
         let mut dollars = vec![2];
         dollars.extend_from_slice(b"custom$price$1$12345678\0");
-        assert_eq!(decode_profile_name(&dollars, 2).unwrap(), "custom$price");
+        assert_eq!(decode_profile_name(&dollars, 2).unwrap().display(2), "custom$price");
         assert!(decode_profile_name(&reply, 1).is_err());
         assert!(decode_profile_name(&[0, 0], 0).is_err());
         let mut factory = vec![1];
         factory.extend_from_slice("默认板载2".as_bytes());
         factory.push(0);
-        assert_eq!(decode_profile_name(&factory, 1).unwrap(), "Default onboard 2");
+        let factory = decode_profile_name(&factory, 1).unwrap();
+        assert_eq!(factory.display(1), "Default onboard 2");
+        assert_eq!(factory.label, "默认板载2");
+    }
+
+    #[test]
+    fn rename_payload_keeps_the_slot_and_exact_metadata_with_utf8() {
+        let mut reply = vec![2];
+        reply.extend_from_slice(b"old$label$01$000123\0");
+        let current = decode_profile_name(&reply, 2).unwrap();
+        assert_eq!(current.label, "old$label");
+        assert_eq!(current.suffix, "$01$000123");
+
+        let payload = profile_rename_payload(2, "Montaña", &current.suffix).unwrap();
+        assert_eq!(payload[0], 0x59);
+        assert_eq!(payload[1], 2);
+        assert_eq!(&payload[2..], "Montaña$01$000123\0".as_bytes());
+        let updated = decode_profile_name(&payload[1..], 2).unwrap();
+        assert_eq!(updated.label, "Montaña");
+        assert_eq!(updated.suffix, current.suffix);
+    }
+
+    #[test]
+    fn rename_payload_validates_the_name_and_the_report_capacity() {
+        assert!(profile_rename_payload(3, "Valid", "").is_err());
+        for name in ["", "  ", "abc\0def", "abc\ndef", "Name$1$123", "1234567890123456"] {
+            assert!(profile_rename_payload(0, name, "").is_err(), "{name:?}");
+        }
+        assert!(profile_rename_payload(0, "😀😀😀😀😀😀😀😀", "").is_err());
+        let max_bytes = "名".repeat(15);
+        let fits = format!("$1${}", "0".repeat(13));
+        assert_eq!(profile_rename_payload(0, &max_bytes, &fits).unwrap().len(), 64);
+        assert!(profile_rename_payload(0, &max_bytes, &(fits + "1")).is_err());
     }
 
     #[test]
@@ -824,10 +1065,48 @@ mod enhanced_tests {
         }
         config.body[17] = 0xd1; // Extreme, motion sync enabled, 1 mm LOD
         config.body[49] = 0xf1; // Existing rotation must not be rewritten.
-        let mode_only = performance_payload(&config, 1, config.perf_flags(), Some(2));
+        let mode_only = performance_payload(&config, 1, config.perf_flags(), Some(2), None);
         assert_eq!(mode_only, [0x42, 1, 0, 0, 0, 0, 0, 2, 0, 0]);
-        let flags_only = performance_payload(&config, 1, (true, false, false), None);
+        let flags_only = performance_payload(&config, 1, (true, false, false), None, None);
         assert_eq!(flags_only, [0x42, 1, 1, 0, 2, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ultra_plus_restores_lod_before_changing_mode_and_omits_an_unchanged_mode() {
+        let mut before = Config { body: [0; 63] };
+        before.body[17] = 0x02; // 2 mm, factory Performance mode.
+        let model = model(L7_ULTRA_PLUS_PID);
+        for (requested_mode, expected_reports) in [(1, vec![0]), (2, vec![0, 2])] {
+            let mut reports = Vec::new();
+            apply_readable_performance(
+                model, &before, 0, before.perf_flags(), Some(requested_mode),
+                |config, mode| {
+                    let report = performance_payload(config, 0, before.perf_flags(), mode, None);
+                    let mut updated = Config { body: config.body };
+                    if let Some(mode) = mode {
+                        assert_eq!(model.current_lod(config), 0);
+                        updated.body[17] = mode << 6;
+                    } else {
+                        assert_eq!(model.current_lod(config), 2);
+                        updated.body[17] = 0;
+                    }
+                    assert_eq!(report[1], 0);
+                    reports.push(report[7]);
+                    Ok(updated)
+                },
+            ).unwrap();
+            assert_eq!(reports, expected_reports);
+        }
+    }
+
+    #[test]
+    fn ultra_plus_rotation_write_encodes_the_signed_byte_and_preserves_performance() {
+        let mut config = Config { body: [0; 63] };
+        config.body[17] = 0xd1; // Extreme, motion sync enabled, 1 mm LOD
+        for (angle, raw) in [(0, 0), (5, 5), (-5, 251)] {
+            let payload = performance_payload(&config, 1, config.perf_flags(), None, Some(angle));
+            assert_eq!(payload, [0x42, 1, 0, 0, 0, 0, 0, 0, 1, raw]);
+        }
     }
 
     #[test]
@@ -836,5 +1115,22 @@ mod enhanced_tests {
         assert_eq!(decode_link(0x4015, 0x31), (1, true));
         assert_eq!(decode_link(0x00b0, 0x09), (1, true));
         assert_eq!(decode_link(0x4016, 0x01), (1, false));
+    }
+
+    #[test]
+    fn receiver_wake_samples_distinguish_empty_identity_and_configuration() {
+        let mut reply = [0; 20];
+        assert!(decode_identity(&reply).unwrap().is_none());
+        reply[..4].copy_from_slice(&[0x37, 0x38, 0x16, 0x40]);
+        reply[8] = 0x09;
+        reply[9] = 89;
+        let identity = decode_identity(&reply).unwrap().unwrap();
+        assert_eq!(identity.pid, L7_ULTRA_PLUS_PID);
+        assert_eq!(identity.connect_mode, 1);
+        assert!(identity.connected);
+        let mut config = [0; 63];
+        assert!(Config::from_reply(&config).unwrap().is_none());
+        config[4..6].copy_from_slice(&800u16.to_le_bytes());
+        assert!(Config::from_reply(&config).unwrap().is_some());
     }
 }

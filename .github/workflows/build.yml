@@ -17,7 +17,7 @@ jobs:
         shell: bash
     steps:
       - name: Install build dependencies
-        run: pacman -Syu --noconfirm --needed git rust qt6-base qt6-declarative systemd-libs libnotify
+        run: pacman -Syu --noconfirm --needed git rust qt6-base qt6-declarative kirigami qqc2-desktop-style systemd-libs libnotify
 
       - uses: actions/checkout@v7
         with:

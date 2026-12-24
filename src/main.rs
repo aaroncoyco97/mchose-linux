@@ -33,12 +33,16 @@ mchose - configure MCHOSE mice on Linux
   mchose debounce <ms>
   mchose sleep <minutes>         0 disables
   mchose profile <0-2>
+  mchose profile rename <0-2> -- <name>  L7 Ultra+
+  mchose inspect-mhub-profile <file>    preview a local L7 Ultra+ JSON export
+  mchose restore-mhub-backup <file>     recover an L7 Ultra+ slot before import
 
   mchose lod <mm>                lift-off distance, model dependent
   mchose motion-sync <on|off>
   mchose ripple <on|off>
   mchose angle-snap <on|off>
   mchose performance-mode <performance|gaming|extreme>  L7 Ultra family
+  mchose sensor-rotation <degrees>  -30..30 on L7 Ultra+
   mchose game-mode <1|2|3>
 
   mchose backup [file]           save the config block
@@ -58,6 +62,24 @@ Newer models expose it in the configuration.
 ";
 
 fn main() -> ExitCode {
+    // File inspection stays independent of the session service and the mouse.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "inspect-mhub-profile") {
+        let (Some(path), None) = (args.next(), args.next()) else {
+            eprintln!("usage: mchose inspect-mhub-profile <file>");
+            return ExitCode::FAILURE;
+        };
+        return match mchose::mhub::inspect_file(std::path::Path::new(&path)) {
+            Ok(preview) => {
+                println!("{preview}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("mchose: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--serve") {
         return match mchose::service::serve() { Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("{e}"); ExitCode::FAILURE } };
@@ -84,10 +106,16 @@ type R = Result<(), String>;
 
 fn run(args: &[String]) -> R {
     let mut args: Vec<String> = args.to_vec();
+    let literal_args = args.iter().position(|arg| arg == "--").map(|index| {
+        let mut tail = args.split_off(index);
+        tail.remove(0);
+        tail
+    });
     let explicit = take_option(&mut args, "--device");
     let raw_flag = take_flag(&mut args, "--raw");
     let stage_opt = take_option(&mut args, "--stage");
     let list_opt = take_option(&mut args, "--list");
+    args.extend(literal_args.into_iter().flatten());
 
     let command = args.first().map(String::as_str).unwrap_or("info");
     if matches!(command, "-h" | "--help" | "help") {
@@ -152,6 +180,44 @@ fn run(args: &[String]) -> R {
         "rate" => rate(dev, num(args.get(1), "rate <hz>")?, identity.connect_mode),
         "debounce" => debounce(dev, num(args.get(1), "debounce <ms>")?),
         "sleep" => sleep_minutes(dev, num(args.get(1), "sleep <minutes>")?),
+        "apply-mhub-profile" => {
+            let [_, slot, link, file, preview] = args.as_slice() else {
+                return Err("Open and confirm the M HUB profile preview before applying it.".into());
+            };
+            let slot: u8 = slot.parse().map_err(|_| "Invalid onboard slot.")?;
+            let preview = serde_json::from_str(preview).map_err(|_| "Invalid M HUB profile preview.")?;
+            let backup = mchose::mhub_import::apply(
+                dev, &identity, slot, link, std::path::Path::new(file), &preview, &state_dir(),
+            )?;
+            println!("Applied to onboard slot {}. Backup saved at {}", slot + 1, backup.display());
+            Ok(())
+        }
+        "restore-mhub-backup" => {
+            let [_, file] = args.as_slice() else {
+                return Err("usage: mchose restore-mhub-backup <file>".into());
+            };
+            let (slot, backup) = mchose::mhub_import::restore(
+                dev, &identity, std::path::Path::new(file), &state_dir(),
+            )?;
+            println!("Restored onboard slot {}. Pre-restore backup saved at {}", slot + 1, backup.display());
+            Ok(())
+        }
+        "profile" if args.get(1).is_some_and(|arg| arg == "rename") => {
+            if identity.pid != proto::L7_ULTRA_PLUS_PID {
+                return Err("Renaming onboard profiles is unavailable on this model".into());
+            }
+            if args.len() != 4 {
+                return Err("usage: mchose profile rename <0-2> -- <name>".into());
+            }
+            let slot: u8 = num(args.get(2), "profile rename <0-2> -- <name>")?;
+            if slot > 2 {
+                return Err("profile takes 0, 1 or 2".into());
+            }
+            let name = &args[3];
+            proto::rename_ultra_plus_profile(dev, slot, name).map_err(io)?;
+            println!("Onboard profile {} renamed to {name:?}", slot + 1);
+            Ok(())
+        }
         "profile" => {
             let p: u8 = num(args.get(1), "profile <0-2>")?;
             if p > 2 { return Err("profile takes 0, 1 or 2".into()); }
@@ -208,6 +274,20 @@ fn run(args: &[String]) -> R {
                 _ => return Err("performance-mode takes performance, gaming or extreme".into()),
             };
             performance_mode(dev, model, mode)
+        }
+        "sensor-rotation" => {
+            let angle: i8 = num(args.get(1), "sensor-rotation <-30..30>")?;
+            if identity.pid != proto::L7_ULTRA_PLUS_PID {
+                return Err("Sensor rotation is unavailable on this model".into());
+            }
+            if !(-30..=30).contains(&angle) {
+                return Err("Sensor rotation must be between -30 and 30 degrees".into());
+            }
+            let c = Config::read(dev).map_err(io)?;
+            save_original(&c)?;
+            proto::set_ultra_plus_rotation(dev, identity.pid, &c, angle).map_err(io)?;
+            println!("sensor rotation {angle}°");
+            Ok(())
         }
         "game-mode" => {
             let mode: u8 = num(args.get(1), "game-mode <1|2|3>")?;
@@ -303,6 +383,9 @@ fn info(dev: &HidRaw) -> R {
         println!("firmware    {:#010x}", id.firmware);
     } else {
         println!("firmware    {version}");
+    }
+    if let Some(version) = proto::receiver_version_string(dev, &id) {
+        println!("receiver firmware {version}");
     }
     println!(
         "link        {} ({})",
