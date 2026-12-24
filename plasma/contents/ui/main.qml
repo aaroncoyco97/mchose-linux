@@ -7,6 +7,7 @@ import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PC
 import org.kde.plasma.workspace.dbus as DBus
+import org.kde.taskmanager as TaskManager
 
 PlasmoidItem {
     id: root
@@ -55,13 +56,28 @@ PlasmoidItem {
                 device = { connected: false }
                 return
             }
-            try {
-                device = JSON.parse(value)
-            } catch (e) {
-                device = { connected: false }
-                error = String(e)
-            }
+            applyStatus(value)
         })
+    }
+
+    function applyStatus(value) {
+        try {
+            device = JSON.parse(value)
+            error = ""
+        } catch (e) {
+            device = { connected: false }
+            error = String(e)
+        }
+    }
+
+    DBus.SignalWatcher {
+        busType: DBus.BusType.Session
+        service: "org.mchose.Mouse"
+        path: "/org/mchose/Mouse"
+        iface: "org.mchose.Mouse"
+        function dbusStatusChanged(value) {
+            root.applyStatus(String(value))
+        }
     }
 
     DBus.DBusServiceWatcher {
@@ -73,7 +89,7 @@ PlasmoidItem {
         }
     }
 
-    // This only reads the daemon's cache. The daemon polls the mouse every 60 s.
+    // Fallback cache read if the widget missed a status signal.
     Timer {
         interval: 5000
         repeat: true
@@ -123,10 +139,19 @@ PlasmoidItem {
     }
 
     fullRepresentation: PC.Pane {
+        id: popup
+        property bool launchUnavailable: false
         Layout.minimumWidth: Kirigami.Units.gridUnit * 15
         Layout.minimumHeight: content.implicitHeight + Kirigami.Units.largeSpacing * 2
         Layout.preferredWidth: Kirigami.Units.gridUnit * 18
         padding: Kirigami.Units.largeSpacing
+
+        TaskManager.TasksModel {
+            id: applicationLauncher
+            launcherList: ["applications:mchose.desktop"]
+            separateLaunchers: true
+            hideActivatedLaunchers: false
+        }
 
         ColumnLayout {
             id: content
@@ -201,10 +226,25 @@ PlasmoidItem {
                 text: i18n("Open mouse settings")
                 icon.name: "settings-configure"
                 Layout.fillWidth: true
-                onClicked: root.call("Launch", (value, errorText) => {
-                    root.error = errorText
-                    if (!errorText) root.expanded = false
-                })
+                onClicked: {
+                    // Launch the menu entry with Plasma's graphical session.
+                    for (let row = 0; row < applicationLauncher.rowCount(); ++row) {
+                        const index = applicationLauncher.makeModelIndex(row)
+                        if (applicationLauncher.data(index, TaskManager.AbstractTasksModel.IsLauncher)) {
+                            popup.launchUnavailable = false
+                            applicationLauncher.requestActivate(index)
+                            root.expanded = false
+                            return
+                        }
+                    }
+                    popup.launchUnavailable = true
+                }
+            }
+            PC.Label {
+                visible: popup.launchUnavailable
+                text: i18n("Plasma could not find the MCHOSE Mouse application.")
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
             }
             Item { Layout.fillHeight: true }
         }

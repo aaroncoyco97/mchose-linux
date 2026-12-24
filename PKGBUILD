@@ -1,16 +1,15 @@
 # Build from the local mchose-linux source checkout.
 pkgname=mchose-linux
 pkgver=0.1.0
-pkgrel=7
+pkgrel=16
 pkgdesc='MCHOSE mouse configurator, CLI, session service and Plasma battery widget'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 url='https://github.com/aaroncoyco97/mchose-linux'
-depends=('glibc' 'systemd-libs' 'qt6-base' 'qt6-declarative' 'libnotify')
+depends=('glibc' 'systemd-libs' 'qt6-base' 'qt6-declarative' 'kirigami' 'qqc2-desktop-style' 'libnotify')
 makedepends=('rust' 'gcc' 'make')
 optdepends=('plasma-workspace: Plasma 6 battery widget'
-            'qt6-wayland: native Wayland support'
-            'qqc2-desktop-style: KDE desktop theme')
+            'qt6-wayland: native Wayland support')
 source=()
 
 prepare() {
