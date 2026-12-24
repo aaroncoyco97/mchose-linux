@@ -15,22 +15,25 @@
 > **Unofficial community project.** This software is not made by, affiliated
 > with, or endorsed by MCHOSE. MCHOSE and M HUB are trademarks of their owner.
 
-This is a Linux-focused fork of [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux). It keeps the original Rust device support and adds a Qt 6 desktop configurator, a user-session D-Bus service, and a Plasma 6 widget. The goal is to make the everyday mouse controls available from Linux while keeping settings stored on the mouse usable across Linux and Windows.
+This is a Linux-focused fork of [alexfrih/mchose-linux](https://github.com/alexfrih/mchose-linux). It keeps the original Rust device support and adds a Qt 6 and KDE Kirigami desktop configurator, a user-session D-Bus service, and a Plasma 6 widget. The goal is to make the everyday mouse controls available from Linux while keeping settings stored on the mouse usable across Linux and Windows. On Plasma, the configurator follows your desktop theme, color scheme and icons.
 
 <p align="center">
-  <img src="docs/images/mchose-ui-render.jpg" alt="Illustrative render of the MCHOSE Mouse Linux configurator showing an L7 Ultra+ status, performance controls, and the Plasma battery widget" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-breeze-dark.png">
+    <img src="docs/images/overview-breeze.png" alt="MCHOSE Mouse overview showing the L7 Ultra+ battery, connection, DPI, polling rate and active profile in the KDE Breeze theme" width="900">
+  </picture>
   <br>
-  <sub>Illustrative UI render based on the implemented controls; this is not a screenshot of the running application.</sub>
+  <sub>Qt 6 and Kirigami configurator rendered with sample device data in Breeze Light and Dark.</sub>
 </p>
 
 ## What you can do
 
 | Area | Available controls |
 | --- | --- |
-| Device status | Model, firmware, connection type, battery and charging state |
+| Device status | Model, mouse firmware, receiver firmware on L7 Ultra+ over 2.4 GHz, connection type, battery and charging state |
 | Sensitivity | DPI stages, independent X/Y DPI where supported, active stage and enabled stage count |
-| Performance | Polling rate, lift-off distance, debounce, sleep timer and model-specific sensor options |
-| Profiles | Switch onboard profiles, read profile names on supported Ultra-family firmware, save and apply Linux presets |
+| Performance | Polling rate, lift-off distance, debounce, sleep timer, sensor rotation on L7 Ultra+ and other model-specific sensor options |
+| Profiles | Switch onboard profiles, rename slots and import M HUB JSON with a destination backup on L7 Ultra+, save and apply Linux presets |
 | Buttons | Apply supported button assignments on compatible models |
 | Monitoring | Plasma battery widget, configurable refresh interval and low-battery notifications at 20% and 10% |
 | Safety and diagnostics | Configuration backup and restore, device discovery, status JSON and protocol logs |
@@ -48,7 +51,7 @@ Support depends on the device family and firmware. The project identifies the HI
 | G3 | G3 V2, G3 V2 Pro, G3 A and related models | Physical G3 V2 and receiver testing; some controls differ from L7 and are hidden or rejected when unsupported |
 | V3 | A7 V3, K7 V2, A5 V3, G3 V3 and related models | Protocol support recovered and covered by unit tests; physical V3 hardware validation is still needed |
 
-The L7 Ultra+ validation covered DPI (including X/Y), polling rate, battery and charging, three performance modes, lift-off distance, onboard profile switching and profile names, Linux presets, reconnect behavior, and pausing Linux monitoring while using M HUB. The Plasma widget and its test notification were also checked on CachyOS with Plasma 6. See [hardware support and validation](docs/HARDWARE.md) for details and limitations.
+The L7 Ultra+ validation covered DPI (including X/Y), polling rate, battery and charging, three performance modes, lift-off distance, onboard profile switching and profile names, Linux presets, reconnect behavior, and pausing Linux monitoring while using M HUB. Receiver firmware and sensor rotation were verified over 2.4 GHz. On CachyOS with Plasma 6, the widget displayed device state and opened the configurator. The service also delivered a test battery notification. See [hardware support and validation](docs/HARDWARE.md) for details.
 
 ## Install
 
@@ -86,6 +89,7 @@ mchose dpi 1600                        # set active stage DPI
 mchose dpi 1000 1200 --stage 1         # set X/Y DPI on a supported model
 mchose rate 2000                       # set polling rate in Hz
 mchose performance-mode gaming         # Ultra-family mode, when available
+mchose sensor-rotation -5              # adjust the sensor angle on L7 Ultra+
 mchose preset                          # list built-in and saved presets
 ```
 
@@ -104,6 +108,7 @@ The configurator exposes the same model-specific controls in a desktop window. F
 
 - Linux with `systemd` user sessions and hidraw support
 - Rust toolchain, Qt 6 Base and Qt 6 Declarative to build from source
+- KDE Frameworks 6 Kirigami and QQC2 Desktop Style for the configurator
 - Plasma 6 for the optional battery widget
 - Administrator access during installation to install the udev rule
 

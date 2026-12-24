@@ -16,6 +16,11 @@ mchose status-json
 
 The HID node name, such as `/dev/hidraw8`, can change after reconnecting. The service detects nodes dynamically; do not rely on a remembered node number.
 
+When a single L7 receiver is present and the live configuration is unavailable,
+the service checks for a response every two seconds. Once the receiver returns
+a live configuration, the desktop app and Plasma widget receive the updated
+state. The battery refresh interval in Settings is used during normal operation.
+
 ## Permission denied
 
 Check that the package's `70-mchose.rules` is installed, then reload udev and reconnect the mouse:

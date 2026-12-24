@@ -7,7 +7,7 @@ This guide covers the Arch package and a source installation. The service and co
 Install the build tools and Qt dependencies if they are not already present:
 
 ```sh
-sudo pacman -S --needed base-devel rust qt6-base qt6-declarative systemd-libs libnotify
+sudo pacman -S --needed base-devel rust qt6-base qt6-declarative kirigami qqc2-desktop-style systemd-libs libnotify
 ```
 
 Clone and install the package:
@@ -37,6 +37,7 @@ Install these tools and libraries using your distribution's package manager:
 - Rust and Cargo
 - C++ compiler and `make`
 - Qt 6 Base and Qt 6 Declarative, including `qmake6`
+- KDE Frameworks 6 Kirigami and QQC2 Desktop Style (for the Qt Quick UI)
 - systemd development files
 - libnotify
 - Plasma 6 workspace, if you want the widget

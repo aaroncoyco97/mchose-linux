@@ -6,14 +6,24 @@ The desktop configurator, CLI, Plasma widget, and session service share one devi
 
 Launch **MCHOSE Mouse** from the application menu or run `mchose-gui`. Its pages cover:
 
-- **General:** connection, battery, active DPI and polling rate
+- **Overview:** connection, battery and charging, mouse and receiver firmware, active DPI, polling rate, performance mode and profiles
 - **DPI:** enabled stages and X/Y sensitivity when supported
-- **Performance:** polling rate, performance mode, LOD, motion processing, debounce and sleep
+- **Performance:** polling rate, performance mode, LOD, sensor rotation on L7 Ultra+, motion processing, debounce and sleep
 - **Buttons:** supported assignments for the model
-- **Profiles:** onboard profile selection, saved Linux presets, and configuration import/export
+- **Profiles:** onboard profile selection and renaming on L7 Ultra+, saved Linux presets, M HUB JSON import, and binary configuration backup and restore
 - **Settings:** battery refresh interval, low-battery notifications, and diagnostics
 
 Controls appear only when the connected model reports support for them. A sleeping mouse may need a movement before its live configuration can be read.
+
+On the L7 Ultra+, Overview shows the receiver firmware while connected over 2.4 GHz. Performance shows the current sensor angle. Changes made in M HUB appear after you close M HUB, resume monitoring and refresh.
+
+The Qt 6 interface follows the KDE desktop theme on Plasma. Use the keyboard to move between navigation entries with the arrow keys, Tab to move between controls, and Ctrl+R to refresh the mouse configuration.
+
+![Performance settings in Breeze](images/performance-breeze.png)
+
+![DPI stages in Breeze](images/dpi-breeze.png)
+
+The screenshots are from the QML interface rendered with sample device data.
 
 ## CLI basics
 
@@ -45,6 +55,10 @@ mchose performance-mode gaming
 mchose performance-mode extreme
 ```
 
+On the L7 Ultra+, set the angle under **Performance → Tracking and sensor**
+and select **Apply**. The range is −30° to +30°. Use 0° to reset the rotation.
+The CLI accepts the same values, for example `mchose sensor-rotation -5`.
+
 Other controls are available only when reported by the model:
 
 ```sh
@@ -58,6 +72,17 @@ mchose game-mode 1
 
 Onboard profiles are stored in the mouse. Select one with `mchose profile 0`, `1`, or `2`. Some Ultra-family firmware also reports the name stored in each slot. Onboard profiles travel with the mouse when it is connected to Windows.
 
+On the L7 Ultra+, open **Profiles → Rename onboard profile**, choose a slot,
+and enter a name of up to 15 characters. The dialog pre-fills the name
+stored on the mouse so you can copy it before renaming. The active slot
+stays selected, and any M HUB metadata attached to the renamed slot is
+kept. The CLI numbers slots from zero, so the following renames the first
+slot:
+
+```sh
+mchose profile rename 0 -- "Montaña"
+```
+
 Linux presets are separate named settings stored on the Linux system:
 
 ```sh
@@ -69,6 +94,39 @@ mchose preset my-settings
 ```
 
 User presets live in `~/.config/mchose/presets.conf`. They do not replace M HUB cloud profiles and are not transferred to Windows. Applying a preset changes supported settings in the currently selected onboard profile.
+
+## Import an M HUB profile
+
+Export an L7 Ultra+ profile as JSON from M HUB. In the Linux configurator,
+open **Profiles → Inspect M HUB profile** and select the file. The dialog
+lists the file's DPI stages, USB and wireless polling, and sensor settings
+alongside those of the active profile when the matching mouse is connected.
+Values that differ are highlighted. A dash marks a value that is unavailable.
+
+For single-model L7 Ultra+ exports up to 1 MiB, the preview reports the
+presence of button assignments or macros. The command-line inspector also
+works offline:
+
+```sh
+mchose inspect-mhub-profile ~/Downloads/profile.json
+```
+
+With the L7 Ultra+ connected by USB or 2.4 GHz, choose **Destination slot**,
+then **Apply to slot… → Back up and apply**. The selected slot is temporarily
+activated so the app can read and back up its original settings. The import
+writes the DPI tables and stages, polling for the current connection,
+performance mode, LOD, rotation when present, sensor toggles, debounce and
+sleep. It keeps the slot's name, button assignments and macros, and returns
+to the previously active slot.
+
+The result shows the backup path in
+`~/.local/state/mchose/mhub-backups/` (or the corresponding
+`$XDG_STATE_HOME` directory). To recover the backed-up slot, use the same
+connection type. The restore command also saves a new backup:
+
+```sh
+mchose restore-mhub-backup "/path/to/slot-backup.json"
+```
 
 ## Back up settings
 
