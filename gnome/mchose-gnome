@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""GTK client for the MCHOSE user-session service."""
+
+import json
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+
+SERVICE = "org.mchose.Mouse"
+OBJECT_PATH = "/org/mchose/Mouse"
+APP_ID = "org.mchose.Configurator"
+
+
+def object_reply(value):
+    result = json.loads(value.unpack()[0])
+    if not isinstance(result, dict):
+        raise ValueError("The mouse service returned an invalid response.")
+    return result
+
+
+class MouseWindow(Adw.ApplicationWindow):
+    def __init__(self, application):
+        super().__init__(application=application, title="MCHOSE Mouse",
+                         default_width=550, default_height=620)
+        self.proxy = None
+        self.busy = False
+        self.state = {}
+        self.settings_key = None
+        self.rates = []
+        self.controls = []
+        self.overlay = Adw.ToastOverlay()
+        self.set_content(self.overlay)
+        view = Adw.ToolbarView()
+        self.overlay.set_child(view)
+        header = Adw.HeaderBar()
+        view.add_top_bar(header)
+        self.refresh = Gtk.Button(icon_name="view-refresh-symbolic",
+                                  tooltip_text="Refresh mouse status")
+        self.refresh.connect("clicked", lambda _: self.request_status("Refresh"))
+        header.pack_end(self.refresh)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        view.set_content(column)
+        self.banner = Adw.Banner(title="Connecting to the mouse service…", revealed=True)
+        column.append(self.banner)
+        self.page = Adw.PreferencesPage(vexpand=True)
+        column.append(self.page)
+
+        self.device = Adw.PreferencesGroup(title="Mouse")
+        self.page.add(self.device)
+        self.connection = Adw.ActionRow(title="Connection")
+        self.battery = Adw.ActionRow(title="Battery")
+        self.active_dpi = Adw.ActionRow(title="Active DPI")
+        for row in (self.connection, self.battery, self.active_dpi):
+            self.device.add(row)
+        self.sensitivity = Adw.PreferencesGroup(title="Sensitivity",
+                                                description="DPI changes apply to the active stage.")
+        self.page.add(self.sensitivity)
+        self.stage = self.choice(self.sensitivity, "Active stage", self.set_stage)
+        self.stage_count = self.spin(self.sensitivity, "Enabled stages", self.set_stage_count)
+        self.dpi_x = self.spin(self.sensitivity, "Horizontal DPI")
+        self.dpi_y = self.spin(self.sensitivity, "Vertical DPI")
+        dpi_apply = Adw.ActionRow(title="DPI changes")
+        self.sensitivity.add(dpi_apply)
+        self.add_apply(dpi_apply, "DPI changes", self.set_dpi)
+        settings = Adw.PreferencesGroup(title="Performance and profiles")
+        self.page.add(settings)
+        self.rate = self.choice(settings, "Polling rate", self.set_rate)
+        self.profile = self.choice(settings, "Onboard profile", self.set_profile)
+        self.update({}, "Connecting to the mouse service…")
+        Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
+                                  None, SERVICE, OBJECT_PATH, SERVICE, None, self.proxy_ready)
+
+    def choice(self, group, title, apply):
+        row = Adw.ComboRow(title=title)
+        group.add(row)
+        self.add_apply(row, title, apply)
+        return row
+
+    def spin(self, group, title, apply=None):
+        adjustment = Gtk.Adjustment(value=1, lower=1, upper=6, step_increment=1)
+        row = Adw.SpinRow(title=title, adjustment=adjustment, numeric=True, snap_to_ticks=True)
+        group.add(row)
+        if apply:
+            self.add_apply(row, title, apply)
+        else:
+            self.controls.append(row)
+        return row
+
+    def add_apply(self, row, title, apply):
+        button = Gtk.Button(label="Apply", valign=Gtk.Align.CENTER,
+                            tooltip_text=f"Apply {title.lower()}")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"Apply {title.lower()}"])
+        button.connect("clicked", lambda _: apply())
+        row.add_suffix(button)
+        self.controls.append(row)
+
+    def proxy_ready(self, _source, result):
+        try:
+            self.proxy = Gio.DBusProxy.new_for_bus_finish(result)
+        except GLib.Error as error:
+            self.update({}, str(error))
+            return
+        self.proxy.connect("g-signal", self.signal_received)
+        self.proxy.connect("notify::g-name-owner", self.owner_changed)
+        self.request_status()
+
+    def owner_changed(self, proxy, _spec):
+        if proxy.get_name_owner():
+            if not self.busy:
+                self.request_status()
+        else:
+            self.update({}, "The mouse service stopped. Refresh to reconnect.")
+
+    def signal_received(self, _proxy, _sender, signal, value):
+        if signal == "StatusChanged":
+            try:
+                self.update(object_reply(value))
+            except ValueError as error:
+                self.update({}, str(error))
+
+    def request_status(self, method="GetStatus"):
+        self.call(method, None, self.status_finished)
+
+    def call(self, method, parameters, done):
+        if not self.proxy or self.busy:
+            return
+        self.busy = True
+        self.set_controls()
+        self.proxy.call(method, parameters, Gio.DBusCallFlags.NONE, 90000, None, done)
+
+    def status_finished(self, proxy, result):
+        self.busy = False
+        try:
+            self.update(object_reply(proxy.call_finish(result)))
+        except (GLib.Error, ValueError) as error:
+            self.update({}, str(error))
+
+    def run(self, *args):
+        if self.state.get("connected") and self.state.get("config_available"):
+            request = GLib.Variant("(s)", (json.dumps({"args": args}),))
+            self.call("Run", request, self.run_finished)
+
+    def run_finished(self, proxy, result):
+        self.busy = False
+        try:
+            response = object_reply(proxy.call_finish(result))
+            message = (response.get("stderr") or "Could not apply the setting."
+                       if response.get("code") else response.get("stdout") or "Setting applied.")
+            self.overlay.add_toast(Adw.Toast(title=message.strip(), use_markup=False))
+        except (GLib.Error, ValueError) as error:
+            self.overlay.add_toast(Adw.Toast(title=str(error), use_markup=False))
+        self.settings_key = None
+        self.request_status()
+
+    def set_controls(self):
+        self.refresh.set_sensitive(self.proxy is not None and not self.busy)
+        enabled = self.state.get("connected") and self.state.get("config_available") and not self.busy
+        for control in self.controls:
+            control.set_sensitive(bool(enabled))
+
+    def update(self, state, error=None):
+        self.state = state
+        online = state.get("connected", False)
+        ready = online and state.get("config_available", False)
+        charge = state.get("battery") if online else state.get("last_battery")
+        self.device.set_title(GLib.markup_escape_text(state.get("name") or state.get("last_name") or "Mouse"))
+        self.connection.set_subtitle(state.get("connection") or "Disconnected")
+        self.battery.set_subtitle("—" if charge is None else f"{charge}%"
+                                  + (" · Last reading" if not online else
+                                     " · Charging" if state.get("charging") else ""))
+        x = state.get("active_dpi")
+        y = state.get("active_dpi_y")
+        self.active_dpi.set_subtitle("—" if not ready or x is None else
+                                      f"{x} × {y}" if state.get("axes") and y is not None else str(x))
+        self.banner.set_title(error or state.get("config_error") or state.get("error") or
+                              "Connect or wake the mouse to read its settings.")
+        self.banner.set_revealed(bool(error or not ready))
+        # Preserve edits across battery and connection status signals that do
+        # not change the displayed configuration.
+        key = tuple(state.get(field) for field in (
+            "device", "connection", "family", "config_available", "stage_count", "active_stage",
+            "active_dpi", "active_dpi_y", "dpi_min", "dpi_max", "dpi_step", "axes",
+            "rates", "polling", "profile", "profile_names"))
+        if key != self.settings_key:
+            self.settings_key = key
+            self.load_settings(ready)
+        self.set_controls()
+
+    @staticmethod
+    def set_choices(row, labels, selected):
+        row.set_model(Gtk.StringList.new(labels))
+        row.set_selected(selected if selected in range(len(labels)) else Gtk.INVALID_LIST_POSITION)
+
+    def load_settings(self, ready):
+        state = self.state
+        count = min(state.get("stage_count") or 0, len(state.get("dpi") or []))
+        self.set_choices(self.stage, [f"Stage {i + 1}" for i in range(count)],
+                         state.get("active_stage"))
+        stage_adjustment = self.stage_count.get_adjustment()
+        stage_adjustment.set_upper(len(state.get("dpi") or []) or 6)
+        stage_adjustment.set_value(count or 1)
+        for row, field in ((self.dpi_x, "active_dpi"), (self.dpi_y, "active_dpi_y")):
+            lower = state.get("dpi_min") or 50
+            step = state.get("dpi_step") or 50
+            row.get_adjustment().configure(state.get(field) or lower, lower,
+                                           state.get("dpi_max") or 42000, step, step * 10, 0)
+        self.dpi_y.set_visible(bool(state.get("axes")))
+        self.dpi_x.set_title("Horizontal DPI" if state.get("axes") else "DPI")
+        self.rates = state.get("rates") or []
+        polling = state.get("polling")
+        self.rate.set_visible(bool(self.rates))
+        self.set_choices(self.rate, [f"{rate} Hz" for rate in self.rates],
+                         self.rates.index(polling) if polling in self.rates else None)
+        slot = state.get("profile")
+        # The L7 protocol exposes three onboard slots. Other families can
+        # still use the controls advertised by their status.
+        supports_profiles = ready and state.get("family") == "L7" and slot in range(3)
+        self.profile.set_visible(supports_profiles)
+        names = state.get("profile_names") or []
+        labels = [names[i] if i < len(names) and names[i] else f"Profile {i + 1}" for i in range(3)]
+        self.set_choices(self.profile, labels, slot)
+
+    def set_stage(self):
+        self.set_choice("stage", self.stage, range(self.state.get("stage_count") or 0))
+
+    def set_stage_count(self):
+        self.stage_count.update()
+        self.run("stage-count", str(int(self.stage_count.get_value())))
+
+    def set_dpi(self):
+        stage = self.state.get("active_stage")
+        if stage not in range(self.state.get("stage_count") or 0):
+            return
+        self.dpi_x.update()
+        args = ["dpi", str(int(self.dpi_x.get_value()))]
+        if self.state.get("axes"):
+            self.dpi_y.update()
+            args.append(str(int(self.dpi_y.get_value())))
+        self.run(*args, "--stage", str(stage))
+
+    def set_rate(self):
+        self.set_choice("rate", self.rate, self.rates)
+
+    def set_profile(self):
+        self.set_choice("profile", self.profile, range(3))
+
+    def set_choice(self, command, row, choices):
+        selected = row.get_selected()
+        if selected < len(choices):
+            self.run(command, str(choices[selected]))
+
+
+class Application(Adw.Application):
+    def do_activate(self):
+        window = self.get_active_window() or MouseWindow(self)
+        window.present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(Application(application_id=APP_ID).run())

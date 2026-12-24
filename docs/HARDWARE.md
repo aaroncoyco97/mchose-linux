@@ -36,6 +36,8 @@ Tested on CachyOS with Plasma 6, firmware 5.34.5.0, using both USB and 2.4 GHz r
 - Configurator and widget state recovery after system suspend/resume
 - Configurator and widget resynchronized automatically in about five seconds after moving the sleeping mouse over 2.4 GHz on 0.1.0-16
 
+On 0.1.0-17, the GTK configurator was verified on CachyOS with GNOME Wayland over USB and 2.4 GHz. It recovered state automatically after the mouse woke. The onboard profile `best settings` was intact on returning to Plasma.
+
 ### MCHOSE G3 V2
 
 The G3 transport and core configuration were validated on a wired G3 V2 and its receiver. When both nodes are connected, the wired mouse is the authoritative device for configuration writes; the receiver can expose a private cached configuration.

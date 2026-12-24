@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MCHOSE Mouse (GNOME)
+Comment=Configure your MCHOSE mouse
+Exec=mchose-gnome
+Icon=input-mouse
+Terminal=false
+Categories=Settings;HardwareSettings;
