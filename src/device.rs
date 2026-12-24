@@ -83,6 +83,10 @@ fn is_preferred_wired(node: &Node) -> bool {
     }
 }
 
+pub(crate) fn is_l7_receiver(node: &Node) -> bool {
+    family_of(node) == Family::L7 && !is_preferred_wired(node)
+}
+
 fn first_responsive<T>(
     nodes: Vec<Node>,
     mut probe: impl FnMut(&Node) -> io::Result<T>,

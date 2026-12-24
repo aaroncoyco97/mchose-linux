@@ -417,6 +417,14 @@ preserve all other settings. For Ultra-family processing toggles, 0 preserves
 the setting, 1 enables it, and 2 disables it. Confirmation checks the new mode,
 LOD, processing flags and retained rotation in `0x67`.
 
+In an L7 Ultra+ restore over 2.4 GHz, the report
+`42 00 00 00 00 00 00 01 00 00` left LOD at 2 mm while the current
+mode was already Performance. Linux now leaves the mode field at zero
+when the mode is unchanged and confirms an LOD or toggle edit before
+sending a separate mode change. The same restore was repeated over
+2.4 GHz. The report `42 00 00 00 00 00 00 00 00 00` restored LOD 0.7 mm,
+and the read-back matched all 63 bytes of the destination backup.
+
 Protocol facts were consulted from [OpenMouse mouse-protocol](https://github.com/OpenMouse-Project/mouse-protocol).
 A physical Gaming-mode write on this receiver sent `0x42 00 00 00 00 00 00 02 00 00`. The sensor byte moved from 0xC0 to 0x80, while LOD, processing flags, DPI and polling remained intact. Performance mode (command byte 01) and Extreme mode (03) were also verified physically, with sensor byte 0x00 and 0xC0 respectively. In Performance mode the immediate subsequent status read temporarily returned an empty config, but the write confirmation had already read the correct sensor byte.
 
@@ -436,7 +444,47 @@ and contains the NUL-terminated UTF-8 name. This is a read-only query; it does
 not switch the current profile. The parser checks the echoed slot and handles
 empty names. A physical read of slot 2 returned a custom name followed by two numerical metadata fields (for example, `example profile$1$12345678`) as its UTF-8 name. M HUB appends two numerical metadata fields separated by dollar signs. The display decoder removes those fields while preserving the visible custom profile name.
 
+For the L7 Ultra+ the rename command is long report `0x12`, command
+`0x59`, the zero-based slot and a NUL-terminated UTF-8 name. When present,
+the two metadata fields from the slot's `0x68` reply are appended unchanged
+to the new label. Linux sends the write once, then confirms the label and
+suffix over `0x68` and checks that the active slot is unchanged. The write
+format was identified in M HUB and tested with synthetic frames. Physical
+validation of the Linux writer is pending.
+
 M HUB interoperability was verified by pausing Linux monitoring, changing LOD
 from 0.7 to 1 mm in M HUB, and resuming monitoring. The sensor byte read 0xC1
 on USB. Sending `0x42 00 00 00 00 00 00 00 00 00` from the Linux CLI restored
 LOD 0.7 mm and sensor byte 0xC0, retaining Extreme mode and the full profile name.
+
+### L7 Ultra+ diagnostic readings
+
+The receiver firmware is read over 2.4 GHz with short report `0x11`,
+command `0x04` and argument `0xAA`. The L7 Ultra+ receiver returned a
+length byte of 7 followed by `5.7.6.0`. The plain `0x04` request returned
+the mouse firmware `5.34.5.0`. A missing or malformed receiver reply
+leaves that version unavailable while the other device readings remain valid.
+
+The rotation reading is byte 49 of the `0x12 / 0x67` configuration body.
+M HUB v3.23.3 interprets it as a signed degree value between −30 and +30.
+The diagnostic output exposes both that interpretation and the raw byte.
+With onboard profile slot 2 selected over 2.4 GHz, the L7 Ultra+ returned
+`0x05` at +5°, `0xFB` at −5°, and `0x00` after returning to 0° in M HUB.
+The Linux writer uses short report `0x11`, command `0x42`, the current
+LOD, `rotateOpen=1`, and the signed angle in `rotateVal`. It confirms the
+angle, profile slot, mode, LOD and processing toggles with a configuration
+read. With the L7 Ultra+ on 2.4 GHz, writes from the Linux GUI produced
+the same three raw values. The status retained onboard profile
+`best settings`, LOD 0.7 mm and Extreme mode through the test.
+The GUI also set −5° and restored 0° over direct USB before returning to
+2.4 GHz.
+
+### Local M HUB profile preview
+
+An L7 Ultra+ export from M HUB wraps one profile under the key
+`MCHOSE L7 Ultra+`. The profile contains its `name` and the decoded
+configuration in `allInfo`. A physical export of the second slot matched
+the previous device read for DPI, polling, lift-off distance, debounce
+and sleep. The Linux inspector decodes a subset of `allInfo` using the
+same L7 Ultra+ ranges and rate table used by device status. Only the
+presence of assignments and macros is reported.
